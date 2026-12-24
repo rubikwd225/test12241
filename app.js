@@ -1,0 +1,1611 @@
+import { db } from "./firebase.js";
+import {
+  doc,
+  getDoc,
+  setDoc,
+  collection,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const QR_SECRET = "HSFS2027_QR_SECRET_KEY";
+const ADMIN_PASSWORD = "327923"; // 運用するパスワードに変更してください
+const TOTAL_ID_LENGTH = 50;
+const SLOTS_PER_DAY1 = 16;
+const SLOTS_PER_DAY2 = 24;
+const NORMAL_PER_SLOT = 30;
+
+const DEBOUNCE_MS = 1400;
+const BANNER_MS = 3500;
+
+let currentRole = null;
+let adminUnlocked = false;
+let currentAdminTab = "manage";
+let slotDayView = "day1";
+
+let lastScanId = "";
+let lastScanAt = 0;
+let scanBusy = false;
+let bannerTimer = null;
+
+let html5QrCode = null;
+let cameraRunning = false;
+let cameraWanted = false;
+
+let unsubSlotsStats = null;
+let unsubSlotsControl = null;
+
+let receptionItems = [];
+let receptionSlotCode = null;
+
+let scannedEntryTickets = [];
+let currentGroupDoc = null;
+let lostTicketIds = new Set();
+
+// 管理者「管理」状態
+let inspectedTicket = null;
+let adminManageMode = null; // "merge" | "revert" | null
+let revertScope = "single"; // "single" | "group"
+let mergeTargetGroup = null;
+
+let inviteItems = [];
+
+const scanAudio = new Audio("./scansound.mp3");
+scanAudio.preload = "auto";
+
+function unlockAudio() {
+  try {
+    scanAudio.muted = true;
+    const p = scanAudio.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        scanAudio.pause();
+        scanAudio.currentTime = 0;
+        scanAudio.muted = false;
+      }).catch(() => {
+        scanAudio.muted = false;
+      });
+    } else {
+      scanAudio.muted = false;
+    }
+  } catch (_) {}
+}
+
+function playScanSound() {
+  try {
+    scanAudio.muted = false;
+    scanAudio.currentTime = 0;
+    const p = scanAudio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
+  } catch (_) {}
+}
+
+const STATUS_JP = {
+  invalid: "受付前",
+  active: "受付",
+  entered: "入場",
+  re_entry_allowed: "再入場許可",
+  re_entered: "再入場",
+  used: "使用済み",
+};
+
+function formatCompactTimestamp(date = new Date()) {
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mi = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${mm}${dd}${hh}${mi}${ss}`;
+}
+
+function appendHistoryEntry(prevHistory, statusKey, stamp = formatCompactTimestamp()) {
+  const token = `${statusKey}${stamp}`;
+  if (!prevHistory) return token;
+  return `${prevHistory}:${token}`;
+}
+
+function formatCompactStampToJp(stamp10) {
+  if (!/^\d{10}$/.test(stamp10)) return stamp10;
+  const m = Number(stamp10.slice(0, 2));
+  const d = Number(stamp10.slice(2, 4));
+  const h = stamp10.slice(4, 6);
+  const min = stamp10.slice(6, 8);
+  const sec = stamp10.slice(8, 10);
+  return `${m}月${d}日${h}時${min}分${sec}秒`;
+}
+
+function parseHistoryEntries(historyStr) {
+  if (!historyStr || typeof historyStr !== "string") return [];
+  return historyStr
+    .split(":")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const match = part.match(/^([a-z_]+?)(\d{10})$/);
+      if (!match) {
+        return { label: part, timeText: "" };
+      }
+      const [, rawKey, stamp] = match;
+      const normalizedKey =
+        rawKey === "re_enrty_allowed"
+          ? "re_entry_allowed"
+          : rawKey === "re_enrty"
+          ? "re_entered"
+          : rawKey;
+      return {
+        label: STATUS_JP[normalizedKey] || normalizedKey,
+        timeText: formatCompactStampToJp(stamp),
+      };
+    });
+}
+
+async function hmacSha256Hex(message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(QR_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function makeQrId50(num) {
+  const prefix = String(num).padStart(4, "0");
+  const needSuffixLen = TOTAL_ID_LENGTH - prefix.length;
+  const h1 = await hmacSha256Hex(`v1:${prefix}`);
+  const h2 = await hmacSha256Hex(`v2:${prefix}`);
+  const suffix = (h1 + h2).slice(0, needSuffixLen);
+  return `${prefix}${suffix}`;
+}
+
+export async function verifyAndGetQrDocId(qrId) {
+  if (typeof qrId !== "string" || qrId.length !== TOTAL_ID_LENGTH) {
+    throw new Error("50文字のQRではありません");
+  }
+  const prefix = qrId.slice(0, 4);
+  if (!/^\d{4}$/.test(prefix)) {
+    throw new Error("QR番号が不正です");
+  }
+  const expected = await makeQrId50(Number(prefix));
+  if (expected !== qrId) {
+    throw new Error("QR署名が一致しません");
+  }
+  return qrId;
+}
+
+function buildSlotDefinitions() {
+  const day1 = [];
+  for (let i = 0; i < SLOTS_PER_DAY1; i++) {
+    const startMin = 12 * 60 + i * 15;
+    const endMin = startMin + 15;
+    const sh = String(Math.floor(startMin / 60)).padStart(2, "0");
+    const sm = String(startMin % 60).padStart(2, "0");
+    const eh = String(Math.floor(endMin / 60)).padStart(2, "0");
+    const em = String(endMin % 60).padStart(2, "0");
+    day1.push({
+      slotCode: `D1_${sh}${sm}`,
+      label: `1日目 ${sh}:${sm}〜${eh}:${em}`,
+      capacity: NORMAL_PER_SLOT,
+    });
+  }
+
+  const day2 = [];
+  for (let i = 0; i < SLOTS_PER_DAY2; i++) {
+    const startMin = 9 * 60 + 30 + i * 15;
+    const endMin = startMin + 15;
+    const sh = String(Math.floor(startMin / 60)).padStart(2, "0");
+    const sm = String(startMin % 60).padStart(2, "0");
+    const eh = String(Math.floor(endMin / 60)).padStart(2, "0");
+    const em = String(endMin % 60).padStart(2, "0");
+    day2.push({
+      slotCode: `D2_${sh}${sm}`,
+      label: `2日目 ${sh}:${sm}〜${eh}:${em}`,
+      capacity: NORMAL_PER_SLOT,
+    });
+  }
+
+  return { day1, day2 };
+}
+
+const { day1: DAY1_SLOTS, day2: DAY2_SLOTS } = buildSlotDefinitions();
+
+const SLOT_LABEL_MAP = new Map([
+  ...DAY1_SLOTS.map((s) => [s.slotCode, s.label]),
+  ...DAY2_SLOTS.map((s) => [s.slotCode, s.label]),
+  ["D3_DAY3", "3日目"],
+]);
+
+function formatSlotLabel(slotCode, fallbackLabel = "") {
+  if (fallbackLabel && !/^(D1_|D2_|D3_)/.test(fallbackLabel)) {
+    return fallbackLabel;
+  }
+  if (slotCode && SLOT_LABEL_MAP.has(slotCode)) {
+    return SLOT_LABEL_MAP.get(slotCode);
+  }
+  const m12 = typeof slotCode === "string" && slotCode.match(/^D([12])_(\d{2})(\d{2})$/);
+  if (m12) {
+    const day = m12[1];
+    const startMin = Number(m12[2]) * 60 + Number(m12[3]);
+    const endMin = startMin + 15;
+    const sh = String(Math.floor(startMin / 60)).padStart(2, "0");
+    const sm = String(startMin % 60).padStart(2, "0");
+    const eh = String(Math.floor(endMin / 60)).padStart(2, "0");
+    const em = String(endMin % 60).padStart(2, "0");
+    return `${day}日目 ${sh}:${sm}〜${eh}:${em}`;
+  }
+  if (slotCode === "D3_DAY3") return "3日目";
+  return fallbackLabel || slotCode || "-";
+}
+
+function getTargetSlotDefs(dayView) {
+  if (dayView === "day1") {
+    return [...DAY1_SLOTS, DAY2_SLOTS[0], DAY2_SLOTS[1]];
+  }
+  return DAY2_SLOTS;
+}
+
+function getEffectiveCap(slotData) {
+  if (typeof slotData?.displayCap === "number") return slotData.displayCap;
+  if (typeof slotData?.capacity === "number") return slotData.capacity;
+  return NORMAL_PER_SLOT;
+}
+
+function getEffectiveGroupCap(slotData) {
+  if (typeof slotData?.groupCap === "number") return slotData.groupCap;
+  return null;
+}
+
+function isSlotClosed(slotData) {
+  if (!slotData) return true;
+  if (slotData.forceEnded === true) return true;
+
+  const groupCap = getEffectiveGroupCap(slotData);
+  const currentGroups = Number(slotData.groupCount || 0);
+  if (groupCap !== null && currentGroups >= groupCap) {
+    return true;
+  }
+
+  const used = Number(slotData.usedCount || 0);
+  const cap = getEffectiveCap(slotData);
+  return cap - used <= 0;
+}
+
+function setBanner(type = "idle", text = "通知なし") {
+  const el = document.getElementById("banner");
+  el.className = `banner ${type}`;
+  el.textContent = text;
+  if (bannerTimer) clearTimeout(bannerTimer);
+  if (type !== "idle") {
+    bannerTimer = setTimeout(() => {
+      el.className = "banner idle";
+      el.textContent = "通知なし";
+    }, BANNER_MS);
+  }
+}
+
+function bindSlideConfirm(trackId, thumbId, labelId, onComplete) {
+  const track = document.getElementById(trackId);
+  const thumb = document.getElementById(thumbId);
+  const label = document.getElementById(labelId);
+  if (!track || !thumb || !label) return;
+
+  let dragging = false;
+  let startX = 0;
+
+  const resetThumb = () => {
+    thumb.style.transform = "translateX(0px)";
+    label.style.opacity = "1";
+  };
+
+  const maxOffset = () => Math.max(0, track.clientWidth - thumb.clientWidth - 8);
+
+  thumb.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    startX = e.clientX;
+    thumb.setPointerCapture(e.pointerId);
+  });
+
+  thumb.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const max = maxOffset();
+    const dx = Math.max(0, Math.min(max, e.clientX - startX));
+    thumb.style.transform = `translateX(${dx}px)`;
+    label.style.opacity = String(Math.max(0.15, 1 - dx / (max || 1)));
+  });
+
+  thumb.addEventListener("pointerup", async (e) => {
+    if (!dragging) return;
+    dragging = false;
+    thumb.releasePointerCapture(e.pointerId);
+    const max = maxOffset();
+    const dx = Math.max(0, Math.min(max, e.clientX - startX));
+    if (max > 0 && dx >= max * 0.92) {
+      thumb.style.transform = `translateX(${max}px)`;
+      try {
+        await onComplete();
+      } catch (err) {
+        setBanner("err", err.message || "確定に失敗しました");
+      } finally {
+        resetThumb();
+      }
+    } else {
+      resetThumb();
+    }
+  });
+}
+
+async function ensureHtml5Qr() {
+  const statusEl = document.getElementById("cam-status");
+
+  if (!cameraWanted) {
+    await stopHtml5Qr();
+    return;
+  }
+
+  if (!window.Html5Qrcode) {
+    statusEl.textContent = "読取ライブラリ未読込";
+    return;
+  }
+
+  if (!html5QrCode) {
+    html5QrCode = new window.Html5Qrcode("qr-reader");
+  }
+
+  if (cameraRunning) {
+    return;
+  }
+
+  try {
+    statusEl.textContent = "起動中...";
+    await html5QrCode.start(
+      { facingMode: "environment" },
+      {
+        fps: 12,
+        qrbox: { width: 210, height: 210 },
+      },
+      (decodedText) => {
+        handleScan(decodedText);
+      },
+      () => {}
+    );
+    cameraRunning = true;
+    statusEl.textContent = "読取中";
+  } catch (err) {
+    console.error(err);
+    cameraRunning = false;
+    statusEl.textContent = "カメラ未許可";
+  }
+}
+
+async function stopHtml5Qr() {
+  if (html5QrCode && cameraRunning) {
+    try {
+      await html5QrCode.stop();
+    } catch (_) {}
+  }
+  cameraRunning = false;
+}
+
+function updateScannerAndBottomPanels() {
+  const sec = document.getElementById("scanner-section");
+  const adminQrPanel = document.getElementById("admin-qr-panel");
+  const adminQrManage = document.getElementById("admin-qr-manage");
+  const adminQrInvite = document.getElementById("admin-qr-invite");
+
+  const isAdminActive = currentRole === "admin" && adminUnlocked;
+
+  const needCam =
+    currentRole === "reception" ||
+    currentRole === "entry" ||
+    currentRole === "reentry" ||
+    (isAdminActive && (currentAdminTab === "manage" || currentAdminTab === "invite"));
+
+  cameraWanted = needCam;
+
+  if (needCam) {
+    sec.classList.remove("hidden");
+    ensureHtml5Qr();
+  } else {
+    sec.classList.add("hidden");
+    stopHtml5Qr();
+  }
+
+  if (isAdminActive && (currentAdminTab === "manage" || currentAdminTab === "invite")) {
+    adminQrPanel.classList.remove("hidden");
+    if (currentAdminTab === "manage") {
+      adminQrManage.classList.remove("hidden");
+      adminQrInvite.classList.add("hidden");
+    } else {
+      adminQrManage.classList.add("hidden");
+      adminQrInvite.classList.remove("hidden");
+    }
+  } else {
+    adminQrPanel.classList.add("hidden");
+  }
+}
+
+function stopAllListeners() {
+  if (unsubSlotsStats) {
+    unsubSlotsStats();
+    unsubSlotsStats = null;
+  }
+  if (unsubSlotsControl) {
+    unsubSlotsControl();
+    unsubSlotsControl = null;
+  }
+}
+
+function resetWorkState() {
+  receptionItems = [];
+  receptionSlotCode = null;
+  scannedEntryTickets = [];
+  currentGroupDoc = null;
+  lostTicketIds = new Set();
+  inviteItems = [];
+  renderWorkPanel();
+}
+
+function renderHistoryList(historyStr) {
+  const ul = document.getElementById("admin-history-list");
+  ul.innerHTML = "";
+  const entries = parseHistoryEntries(historyStr);
+  entries.forEach((entry) => {
+    const li = document.createElement("li");
+    li.className = "history-row";
+    const lbl = document.createElement("span");
+    lbl.className = "history-label";
+    lbl.textContent = entry.label;
+    const tm = document.createElement("span");
+    tm.className = "history-time";
+    tm.textContent = entry.timeText;
+    li.appendChild(lbl);
+    li.appendChild(tm);
+    ul.appendChild(li);
+  });
+}
+
+function syncAdminManageView() {
+  const revertBox = document.getElementById("revert-scope-box");
+  const btnRevertGroup = document.getElementById("btn-revert-group");
+  const btnRevertSingle = document.getElementById("btn-revert-single");
+  const mergeInfo = document.getElementById("admin-merge-info");
+  const slideWrap = document.getElementById("admin-slide-wrap");
+  const slideLabel = document.getElementById("admin-slide-label");
+
+  if (!inspectedTicket) {
+    revertBox.classList.add("hidden");
+    mergeInfo.textContent = "";
+    slideWrap.classList.add("hidden");
+    return;
+  }
+
+  if (adminManageMode === "merge") {
+    revertBox.classList.add("hidden");
+    slideWrap.classList.remove("hidden");
+
+    if (mergeTargetGroup) {
+      const slotText = formatSlotLabel(mergeTargetGroup.slotCode, mergeTargetGroup.slotLabel);
+      mergeInfo.textContent = `組込先グループ: ${mergeTargetGroup.id}（現在${mergeTargetGroup.peopleCount}人 / ${slotText}）`;
+      slideLabel.textContent = "スライドしてグループ組込";
+    } else {
+      mergeInfo.textContent = "組み込みモード：3人以下のグループQRをスキャンしてください";
+      slideLabel.textContent = "3人以下グループ読込後にスライド";
+    }
+  } else if (adminManageMode === "revert") {
+    mergeInfo.textContent = "";
+    revertBox.classList.remove("hidden");
+    slideWrap.classList.remove("hidden");
+
+    const hasGroup = Boolean(inspectedTicket.data.groupDocId);
+    btnRevertGroup.classList.toggle("hidden", !hasGroup);
+    if (!hasGroup) {
+      revertScope = "single";
+    }
+    btnRevertSingle.classList.toggle("active", revertScope === "single");
+    btnRevertGroup.classList.toggle("active", revertScope === "group");
+
+    slideLabel.textContent =
+      revertScope === "group" && hasGroup
+        ? "スライドしてグループ全員を受付前に戻す"
+        : "スライドしてこのチケットを受付前に戻す";
+  }
+}
+
+function resetAdminManageState() {
+  inspectedTicket = null;
+  adminManageMode = null;
+  revertScope = "single";
+  mergeTargetGroup = null;
+  document.getElementById("admin-ticket-detail").textContent = "QRを読み込んでください";
+  document.getElementById("admin-history-list").innerHTML = "";
+  syncAdminManageView();
+}
+
+function syncAdminLockView() {
+  const lockBox = document.getElementById("admin-lock-box");
+  const mainBox = document.getElementById("admin-main-box");
+  const passInput = document.getElementById("admin-pass-input");
+
+  if (adminUnlocked) {
+    lockBox.classList.add("hidden");
+    mainBox.classList.remove("hidden");
+  } else {
+    lockBox.classList.remove("hidden");
+    mainBox.classList.add("hidden");
+    if (passInput) passInput.value = "";
+  }
+  updateScannerAndBottomPanels();
+}
+
+function unlockAdmin() {
+  unlockAudio();
+  const passInput = document.getElementById("admin-pass-input");
+  const entered = (passInput?.value || "").trim();
+  if (!entered) {
+    setBanner("err", "パスワードを入力してください");
+    return;
+  }
+  if (entered !== ADMIN_PASSWORD) {
+    setBanner("err", "パスワードが違います");
+    return;
+  }
+  adminUnlocked = true;
+  if (passInput) passInput.value = "";
+  syncAdminLockView();
+  switchAdminTab(currentAdminTab);
+  setBanner("ok", "管理者モードを解除しました");
+}
+
+async function showRoleMenu() {
+  currentRole = null;
+  adminUnlocked = false;
+  cameraWanted = false;
+  await stopHtml5Qr();
+  stopAllListeners();
+  resetWorkState();
+  resetAdminManageState();
+
+  document.getElementById("btn-back-role").classList.add("hidden");
+  document.getElementById("scanner-section").classList.add("hidden");
+  document.getElementById("admin-qr-panel").classList.add("hidden");
+  document.getElementById("view-work").classList.remove("active");
+  document.getElementById("view-admin").classList.remove("active");
+  document.getElementById("view-role").classList.add("active");
+}
+
+function selectRole(role) {
+  unlockAudio();
+  currentRole = role;
+  adminUnlocked = false;
+  stopAllListeners();
+  resetWorkState();
+  resetAdminManageState();
+
+  document.getElementById("view-role").classList.remove("active");
+  document.getElementById("btn-back-role").classList.remove("hidden");
+
+  if (role === "admin") {
+    document.getElementById("view-work").classList.remove("active");
+    document.getElementById("view-admin").classList.add("active");
+    syncAdminLockView();
+  } else {
+    document.getElementById("view-admin").classList.remove("active");
+    document.getElementById("view-work").classList.add("active");
+    renderWorkPanel();
+    updateScannerAndBottomPanels();
+  }
+}
+
+function switchAdminTab(tab) {
+  if (!adminUnlocked) return;
+  currentAdminTab = tab;
+  if (unsubSlotsStats) {
+    unsubSlotsStats();
+    unsubSlotsStats = null;
+  }
+  if (unsubSlotsControl) {
+    unsubSlotsControl();
+    unsubSlotsControl = null;
+  }
+
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.adminTab === tab);
+  });
+  document.querySelectorAll(".admin-pane").forEach((pane) => {
+    pane.classList.add("hidden");
+  });
+
+  if (tab === "slots") {
+    document.getElementById("admin-tab-slots").classList.remove("hidden");
+    startSlotControlListener();
+  } else if (tab === "stats") {
+    document.getElementById("admin-tab-stats").classList.remove("hidden");
+    startStatsSlotListener();
+  } else if (tab === "invite") {
+    renderInviteUI();
+  }
+
+  updateScannerAndBottomPanels();
+}
+
+function renderLostPanel() {
+  const lostPanel = document.getElementById("lost-panel");
+  const checksEl = document.getElementById("lost-member-checks");
+  checksEl.innerHTML = "";
+
+  if (
+    currentGroupDoc &&
+    Number(currentGroupDoc.peopleCount || 1) >= 2 &&
+    scannedEntryTickets.length < Number(currentGroupDoc.peopleCount || 1)
+  ) {
+    const memberIds = currentGroupDoc.ticketIds || [];
+    const scannedIds = new Set(scannedEntryTickets.map((x) => x.ticketId));
+    const missingIds = memberIds.filter((id) => !scannedIds.has(id));
+
+    lostPanel.classList.remove("hidden");
+    missingIds.forEach((mId, idx) => {
+      const row = document.createElement("label");
+      row.className = "lost-check-row";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = lostTicketIds.has(mId);
+      cb.addEventListener("change", () => {
+        if (cb.checked) lostTicketIds.add(mId);
+        else lostTicketIds.delete(mId);
+      });
+      const txt = document.createElement("span");
+      txt.textContent = `未読取 ${idx + 1}（${mId.slice(0, 4)}）を紛失扱い`;
+      row.appendChild(cb);
+      row.appendChild(txt);
+      checksEl.appendChild(row);
+    });
+  } else {
+    lostPanel.classList.add("hidden");
+  }
+}
+
+function renderWorkPanel() {
+  const titleEl = document.getElementById("work-title");
+  const metaEl = document.getElementById("work-meta");
+  const listEl = document.getElementById("work-list");
+
+  listEl.innerHTML = "";
+
+  if (currentRole === "reception") {
+    titleEl.textContent = "受付（最大4人）";
+    const slotText = receptionSlotCode ? formatSlotLabel(receptionSlotCode) : "未選択";
+    metaEl.textContent = `枠: ${slotText} / ${receptionItems.length}人`;
+    receptionItems.forEach((item) => {
+      const li = document.createElement("li");
+      li.textContent = `${item.data.ticketNo || item.ticketId.slice(0, 4)} (${formatSlotLabel(item.data.slotCode, item.data.slotLabel)})`;
+      listEl.appendChild(li);
+    });
+    document.getElementById("lost-panel").classList.add("hidden");
+  } else if (currentRole === "entry") {
+    const needed = currentGroupDoc?.peopleCount || 1;
+    titleEl.textContent = "入場確定";
+    const slotText = currentGroupDoc
+      ? formatSlotLabel(currentGroupDoc.slotCode, currentGroupDoc.slotLabel)
+      : "";
+    metaEl.textContent = currentGroupDoc
+      ? `枠: ${slotText} / ${scannedEntryTickets.length} / ${needed}人`
+      : `${scannedEntryTickets.length}枚`;
+    scannedEntryTickets.forEach((t) => {
+      const li = document.createElement("li");
+      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${t.data.status}]`;
+      listEl.appendChild(li);
+    });
+    renderLostPanel();
+  } else if (currentRole === "reentry") {
+    const needed = currentGroupDoc?.peopleCount || 1;
+    titleEl.textContent = "再入場許可";
+    metaEl.textContent = currentGroupDoc
+      ? `グループ / ${scannedEntryTickets.length} / ${needed}人`
+      : `${scannedEntryTickets.length}枚`;
+    scannedEntryTickets.forEach((t) => {
+      const li = document.createElement("li");
+      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${t.data.status}]`;
+      listEl.appendChild(li);
+    });
+    renderLostPanel();
+  }
+}
+
+async function handleScan(rawQr) {
+  const qr = (rawQr || "").trim();
+  const now = Date.now();
+  if (!qr || scanBusy) return;
+
+  if (qr === lastScanId && now - lastScanAt < DEBOUNCE_MS) {
+    return;
+  }
+  lastScanId = qr;
+  lastScanAt = now;
+
+  if (!currentRole) {
+    setBanner("err", "先にロールを選んでください");
+    return;
+  }
+  if (currentRole === "admin" && !adminUnlocked) {
+    setBanner("err", "先に管理者パスワードを解除してください");
+    return;
+  }
+
+  scanBusy = true;
+  try {
+    const docId = await verifyAndGetQrDocId(qr);
+    const tSnap = await getDoc(doc(db, "tickets", docId));
+    if (!tSnap.exists()) {
+      throw new Error("未登録のチケットです");
+    }
+    const ticketData = tSnap.data();
+
+    if (currentRole === "reception") {
+      await onReceptionScan(docId, ticketData);
+      playScanSound();
+    } else if (currentRole === "entry") {
+      await onEntryScan(docId, ticketData);
+      playScanSound();
+    } else if (currentRole === "reentry") {
+      await onReentryScan(docId, ticketData);
+      playScanSound();
+    } else if (currentRole === "admin") {
+      if (currentAdminTab === "manage") {
+        await onAdminManageScan(docId, ticketData);
+        playScanSound();
+      } else if (currentAdminTab === "invite") {
+        await onAdminInviteScan(docId, ticketData);
+        playScanSound();
+      }
+    }
+  } catch (err) {
+    setBanner("err", err.message || "読取エラー");
+  } finally {
+    scanBusy = false;
+  }
+}
+
+// ① 受付
+async function onReceptionScan(ticketId, data) {
+  if (data.ticketType !== "normal") {
+    throw new Error("一般券のみ受付できます");
+  }
+  if (data.status !== "invalid") {
+    throw new Error(`受付前ではありません（${data.status}）`);
+  }
+  if (!data.slotCode) {
+    throw new Error("時間枠が未設定です");
+  }
+  if (receptionItems.length >= 4) {
+    throw new Error("最大4人までです");
+  }
+  if (receptionItems.some((x) => x.ticketId === ticketId)) {
+    return;
+  }
+  if (receptionSlotCode && receptionSlotCode !== data.slotCode) {
+    throw new Error(`別枠（${formatSlotLabel(data.slotCode, data.slotLabel)}）は追加できません`);
+  }
+
+  const slotSnap = await getDoc(doc(db, "timeSlots", data.slotCode));
+  if (!slotSnap.exists() || isSlotClosed(slotSnap.data())) {
+    throw new Error("グループ上限到達または終了のため登録できません");
+  }
+
+  if (!receptionSlotCode) {
+    receptionSlotCode = data.slotCode;
+  }
+  receptionItems.push({ ticketId, data });
+  renderWorkPanel();
+  setBanner("ok", `${receptionItems.length}人目を追加しました`);
+}
+
+async function commitReception() {
+  if (receptionItems.length === 0 || !receptionSlotCode) {
+    throw new Error("チケットがありません");
+  }
+  const itemsCopy = [...receptionItems];
+  const slotCode = receptionSlotCode;
+  const addCount = itemsCopy.length;
+  const stamp = formatCompactTimestamp();
+
+  await runTransaction(db, async (tx) => {
+    const slotRef = doc(db, "timeSlots", slotCode);
+    const slotSnap = await tx.get(slotRef);
+    if (!slotSnap.exists()) {
+      throw new Error("時間枠がありません");
+    }
+    const slotData = slotSnap.data();
+    const usedCount = Number(slotData.usedCount || 0);
+    const cap = getEffectiveCap(slotData);
+    const remaining = cap - usedCount;
+    const currentGroups = Number(slotData.groupCount || 0);
+    const groupCap = getEffectiveGroupCap(slotData);
+
+    if (slotData.forceEnded === true || remaining <= 0) {
+      throw new Error("残り枠数0または終了のため登録できません");
+    }
+    if (groupCap !== null && currentGroups >= groupCap) {
+      throw new Error(`グループ数上限（${groupCap}）に達しているため登録できません`);
+    }
+    if (remaining < addCount) {
+      throw new Error(`残り枠（${remaining}）が足りません`);
+    }
+
+    const ticketSnaps = [];
+    for (const it of itemsCopy) {
+      const tRef = doc(db, "tickets", it.ticketId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists() || tSnap.data().status !== "invalid" || tSnap.data().slotCode !== slotCode) {
+        throw new Error(`チケット ${it.ticketNo || it.ticketId} の状態が変わっています`);
+      }
+      ticketSnaps.push({ tRef, tData: tSnap.data() });
+    }
+
+    const groupRef = doc(collection(db, "groups"));
+    tx.set(groupRef, {
+      ticketIds: itemsCopy.map((x) => x.ticketId),
+      slotCode,
+      slotLabel: formatSlotLabel(slotCode, ticketSnaps[0].tData.slotLabel),
+      peopleCount: addCount,
+      ticketType: "normal",
+      createdAt: serverTimestamp(),
+    });
+
+    for (const { tRef, tData } of ticketSnaps) {
+      tx.update(tRef, {
+        status: "active",
+        groupDocId: groupRef.id,
+        history: appendHistoryEntry(tData.history, "active", stamp),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    tx.update(slotRef, {
+      usedCount: usedCount + addCount,
+      groupCount: currentGroups + 1,
+    });
+  });
+
+  resetWorkState();
+  setBanner("ok", `受付完了（${addCount}人）`);
+}
+
+// ② 入場
+async function onEntryScan(ticketId, data) {
+  if (!["active", "re_entry_allowed"].includes(data.status)) {
+    throw new Error(`入場できません（${data.status}）`);
+  }
+  if (scannedEntryTickets.some((x) => x.ticketId === ticketId)) {
+    return;
+  }
+
+  if (data.groupDocId) {
+    if (currentGroupDoc && currentGroupDoc.id !== data.groupDocId) {
+      throw new Error("別のグループです。先にクリアしてください");
+    }
+    if (!currentGroupDoc) {
+      const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
+      if (!gSnap.exists()) throw new Error("グループが見つかりません");
+      currentGroupDoc = { id: gSnap.id, ...gSnap.data() };
+    }
+  } else if (currentGroupDoc) {
+    throw new Error("同じグループのチケットを続けてください");
+  }
+
+  scannedEntryTickets.push({ ticketId, data });
+  renderWorkPanel();
+  setBanner("ok", "読み込みました");
+}
+
+async function commitEntry({ forceLost = false } = {}) {
+  if (scannedEntryTickets.length === 0) {
+    throw new Error("チケットがありません");
+  }
+  const stamp = formatCompactTimestamp();
+
+  await runTransaction(db, async (tx) => {
+    if (currentGroupDoc) {
+      const gRef = doc(db, "groups", currentGroupDoc.id);
+      const gSnap = await tx.get(gRef);
+      if (!gSnap.exists()) throw new Error("グループがありません");
+      const gData = gSnap.data();
+      const needed = Number(gData.peopleCount || 1);
+
+      if (!forceLost && scannedEntryTickets.length < needed) {
+        throw new Error(`${needed}人揃っていません（現在${scannedEntryTickets.length}人）`);
+      }
+
+      const memberIds = gData.ticketIds || scannedEntryTickets.map((x) => x.ticketId);
+      const memberSnaps = [];
+      for (const mId of memberIds) {
+        const mRef = doc(db, "tickets", mId);
+        const mSnap = await tx.get(mRef);
+        if (mSnap.exists()) {
+          memberSnaps.push({ mRef, mData: mSnap.data() });
+        }
+      }
+
+      for (const { mRef, mData } of memberSnaps) {
+        const nextStatus = mData.status === "re_entry_allowed" ? "re_entered" : "entered";
+        const updateFields = {
+          status: nextStatus,
+          history: appendHistoryEntry(mData.history, nextStatus, stamp),
+          updatedAt: serverTimestamp(),
+        };
+        if (forceLost && lostTicketIds.has(mRef.id)) {
+          updateFields.lostFlag = true;
+        }
+        tx.update(mRef, updateFields);
+      }
+    } else {
+      const single = scannedEntryTickets[0];
+      const tRef = doc(db, "tickets", single.ticketId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists()) throw new Error("チケットがありません");
+      const tData = tSnap.data();
+      const isInvite = tData.ticketType === "invitation";
+      const nextStatus =
+        tData.status === "re_entry_allowed" ? "re_entered" : isInvite ? "used" : "entered";
+
+      tx.update(tRef, {
+        status: nextStatus,
+        history: appendHistoryEntry(tData.history, nextStatus, stamp),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+
+  resetWorkState();
+  setBanner("ok", forceLost ? "紛失対応で入場完了" : "入場完了");
+}
+
+// ③ 再入場許可
+async function onReentryScan(ticketId, data) {
+  if (!["entered", "re_entered", "used"].includes(data.status)) {
+    throw new Error(`対象外です（${data.status}）`);
+  }
+  if (scannedEntryTickets.some((x) => x.ticketId === ticketId)) {
+    return;
+  }
+
+  if (data.groupDocId) {
+    if (currentGroupDoc && currentGroupDoc.id !== data.groupDocId) {
+      throw new Error("別のグループです。先にクリアしてください");
+    }
+    if (!currentGroupDoc) {
+      const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
+      if (!gSnap.exists()) throw new Error("グループが見つかりません");
+      currentGroupDoc = { id: gSnap.id, ...gSnap.data() };
+    }
+  }
+
+  scannedEntryTickets.push({ ticketId, data });
+  renderWorkPanel();
+  setBanner("ok", "読み込みました");
+}
+
+async function commitReentry({ forceLost = false } = {}) {
+  if (scannedEntryTickets.length === 0) {
+    throw new Error("チケットがありません");
+  }
+  const stamp = formatCompactTimestamp();
+
+  await runTransaction(db, async (tx) => {
+    if (currentGroupDoc) {
+      const gRef = doc(db, "groups", currentGroupDoc.id);
+      const gSnap = await tx.get(gRef);
+      if (!gSnap.exists()) throw new Error("グループがありません");
+      const gData = gSnap.data();
+      const needed = Number(gData.peopleCount || 1);
+
+      if (!forceLost && scannedEntryTickets.length < needed) {
+        throw new Error(`${needed}人揃っていません`);
+      }
+
+      const memberIds = gData.ticketIds || [];
+      const memberSnaps = [];
+      for (const mId of memberIds) {
+        const mRef = doc(db, "tickets", mId);
+        const mSnap = await tx.get(mRef);
+        if (mSnap.exists()) {
+          memberSnaps.push({ mRef, mData: mSnap.data() });
+        }
+      }
+
+      for (const { mRef, mData } of memberSnaps) {
+        const updateFields = {
+          status: "re_entry_allowed",
+          history: appendHistoryEntry(mData.history, "re_entry_allowed", stamp),
+          updatedAt: serverTimestamp(),
+        };
+        if (forceLost && lostTicketIds.has(mRef.id)) {
+          updateFields.lostFlag = true;
+        }
+        tx.update(mRef, updateFields);
+      }
+    } else {
+      const tRef = doc(db, "tickets", scannedEntryTickets[0].ticketId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists()) throw new Error("チケットがありません");
+      const tData = tSnap.data();
+
+      tx.update(tRef, {
+        status: "re_entry_allowed",
+        history: appendHistoryEntry(tData.history, "re_entry_allowed", stamp),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+
+  resetWorkState();
+  setBanner("ok", forceLost ? "紛失対応で再入場許可" : "再入場を許可しました");
+}
+
+// ④ 管理者 - 管理
+async function onAdminManageScan(ticketId, data) {
+  if (inspectedTicket && adminManageMode === "merge" && data.groupDocId) {
+    const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
+    if (gSnap.exists()) {
+      const gData = gSnap.data();
+      const cnt = Number(gData.peopleCount || 0);
+      const srcSlot = inspectedTicket.data.slotCode || "";
+      const dstSlot = gData.slotCode || "";
+      if (srcSlot && dstSlot && srcSlot !== dstSlot) {
+        throw new Error(
+          `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）`
+        );
+      }
+      if (cnt >= 1 && cnt <= 3) {
+        mergeTargetGroup = { id: gSnap.id, ...gData };
+        syncAdminManageView();
+        setBanner("ok", "組込先グループを選択しました");
+        return;
+      }
+      throw new Error("3人以下のグループのみ選択できます");
+    }
+  }
+
+  inspectedTicket = { ticketId, data };
+  mergeTargetGroup = null;
+  revertScope = "single";
+
+  if (data.status === "invalid") {
+    adminManageMode = "merge";
+  } else {
+    adminManageMode = "revert";
+  }
+
+  const slotText = formatSlotLabel(data.slotCode, data.slotLabel);
+  document.getElementById("admin-ticket-detail").textContent =
+    `番号: ${data.ticketNo || "-"} / 状態: ${STATUS_JP[data.status] || data.status} / 枠: ${slotText} / グループ: ${data.groupDocId || "なし"}`;
+  renderHistoryList(data.history || "");
+  syncAdminManageView();
+  setBanner("ok", adminManageMode === "merge" ? "組み込みモード（グループQRを読込）" : "受付前に戻すモード");
+}
+
+async function revertTicketToInvalid() {
+  if (!inspectedTicket) {
+    throw new Error("先にQRを読み込んでください");
+  }
+  const { ticketId, data } = inspectedTicket;
+  if (data.status === "invalid") {
+    throw new Error("すでに受付前です");
+  }
+
+  const groupId = data.groupDocId || null;
+  const doWholeGroup = revertScope === "group" && Boolean(groupId);
+
+  const confirmMsg = doWholeGroup
+    ? "グループ全員を受付前に戻し、履歴と枠数を削除・減算します。よろしいですか？"
+    : "このチケットを受付前に戻し、履歴を削除します。よろしいですか？";
+  if (!window.confirm(confirmMsg)) {
+    return;
+  }
+
+  await runTransaction(db, async (tx) => {
+    if (doWholeGroup) {
+      const gRef = doc(db, "groups", groupId);
+      const gSnap = await tx.get(gRef);
+      const gData = gSnap.exists() ? gSnap.data() : null;
+      const memberIds = gData?.ticketIds || [ticketId];
+      const slotCode = gData?.slotCode || data.slotCode;
+      const peopleCount = Number(gData?.peopleCount || memberIds.length || 1);
+
+      const memberRefs = [];
+      for (const mId of memberIds) {
+        const mRef = doc(db, "tickets", mId);
+        const mSnap = await tx.get(mRef);
+        if (mSnap.exists()) {
+          memberRefs.push(mRef);
+        }
+      }
+
+      const slotRef = slotCode ? doc(db, "timeSlots", slotCode) : null;
+      const slotSnap = slotRef ? await tx.get(slotRef) : null;
+      const slotData = slotSnap?.exists() ? slotSnap.data() : null;
+
+      for (const mRef of memberRefs) {
+        tx.update(mRef, {
+          status: "invalid",
+          groupDocId: null,
+          lostFlag: false,
+          history: "",
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (slotRef && slotData) {
+        tx.update(slotRef, {
+          usedCount: Math.max(0, Number(slotData.usedCount || 0) - peopleCount),
+          groupCount: Math.max(0, Number(slotData.groupCount || 0) - 1),
+        });
+      }
+      if (gSnap.exists()) {
+        tx.delete(gRef);
+      }
+    } else {
+      const tRef = doc(db, "tickets", ticketId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists()) throw new Error("チケットがありません");
+      const tData = tSnap.data();
+      const prevStatus = tData.status;
+      const slotCode = tData.slotCode;
+
+      const gRef = groupId ? doc(db, "groups", groupId) : null;
+      const gSnap = gRef ? await tx.get(gRef) : null;
+      const gData = gSnap?.exists() ? gSnap.data() : null;
+      const targetSlotCode = gData?.slotCode || slotCode;
+
+      const slotRef = targetSlotCode ? doc(db, "timeSlots", targetSlotCode) : null;
+      const slotSnap = slotRef ? await tx.get(slotRef) : null;
+      const slotData = slotSnap?.exists() ? slotSnap.data() : null;
+
+      tx.update(tRef, {
+        status: "invalid",
+        groupDocId: null,
+        lostFlag: false,
+        history: "",
+        updatedAt: serverTimestamp(),
+      });
+
+      let groupDeleted = false;
+      if (gRef && gData) {
+        const nextIds = (gData.ticketIds || []).filter((id) => id !== ticketId);
+        if (nextIds.length === 0) {
+          tx.delete(gRef);
+          groupDeleted = true;
+        } else {
+          tx.update(gRef, {
+            ticketIds: nextIds,
+            peopleCount: nextIds.length,
+          });
+        }
+      }
+
+      if (slotRef && slotData) {
+        const slotUpdates = {};
+        if (prevStatus !== "invalid") {
+          slotUpdates.usedCount = Math.max(0, Number(slotData.usedCount || 0) - 1);
+        }
+        if (groupDeleted) {
+          slotUpdates.groupCount = Math.max(0, Number(slotData.groupCount || 0) - 1);
+        }
+        if (Object.keys(slotUpdates).length > 0) {
+          tx.update(slotRef, slotUpdates);
+        }
+      }
+    }
+  });
+
+  resetAdminManageState();
+  setBanner("ok", doWholeGroup ? "グループ全員を受付前に戻しました" : "このチケットを受付前に戻しました");
+}
+
+async function mergeIntoSelectedGroup() {
+  if (!inspectedTicket || inspectedTicket.data.status !== "invalid") {
+    throw new Error("受付前のQRを先に読み込んでください");
+  }
+  if (!mergeTargetGroup) {
+    throw new Error("組込先の3人以下グループQRを読み込んでください");
+  }
+  if (Number(mergeTargetGroup.peopleCount || 0) > 3) {
+    throw new Error("3人以下のグループにのみ組み込めます");
+  }
+
+  const srcSlot = inspectedTicket.data.slotCode || "";
+  const dstSlot = mergeTargetGroup.slotCode || "";
+  if (srcSlot && dstSlot && srcSlot !== dstSlot) {
+    throw new Error(
+      `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）`
+    );
+  }
+
+  const addTicketId = inspectedTicket.ticketId;
+  const groupId = mergeTargetGroup.id;
+  const stamp = formatCompactTimestamp();
+
+  await runTransaction(db, async (tx) => {
+    const gRef = doc(db, "groups", groupId);
+    const gSnap = await tx.get(gRef);
+    if (!gSnap.exists()) throw new Error("グループがありません");
+    const gData = gSnap.data();
+    const ids = gData.ticketIds || [];
+    if (ids.length > 3 || ids.includes(addTicketId)) {
+      throw new Error("追加できません");
+    }
+
+    const tRef = doc(db, "tickets", addTicketId);
+    const tSnap = await tx.get(tRef);
+    if (!tSnap.exists() || tSnap.data().status !== "invalid") {
+      throw new Error("チケット状態が不正です");
+    }
+    const tData = tSnap.data();
+
+    const slotRef = doc(db, "timeSlots", gData.slotCode);
+    const slotSnap = await tx.get(slotRef);
+    const slotData = slotSnap.exists() ? slotSnap.data() : null;
+
+    if (slotData) {
+      tx.update(slotRef, {
+        usedCount: Number(slotData.usedCount || 0) + 1,
+      });
+    }
+
+    tx.update(gRef, {
+      ticketIds: [...ids, addTicketId],
+      peopleCount: ids.length + 1,
+    });
+    tx.update(tRef, {
+      status: "active",
+      slotCode: gData.slotCode,
+      slotLabel: formatSlotLabel(gData.slotCode, gData.slotLabel),
+      groupDocId: groupId,
+      history: appendHistoryEntry(tData.history, "active", stamp),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  resetAdminManageState();
+  setBanner("ok", "グループに組み込みました");
+}
+
+// 管理者 - 枠制御（グループ数上限 groupCap・↓↑対応）
+function startSlotControlListener() {
+  if (unsubSlotsControl) unsubSlotsControl();
+  unsubSlotsControl = onSnapshot(collection(db, "timeSlots"), (snap) => {
+    const map = {};
+    snap.forEach((d) => {
+      map[d.id] = d.data();
+    });
+    renderSlotControlList(map);
+  });
+}
+
+function renderSlotControlList(slotsMap) {
+  const ul = document.getElementById("admin-slot-list");
+  ul.innerHTML = "";
+  const defs = getTargetSlotDefs(slotDayView);
+
+  for (const def of defs) {
+    const code = def.slotCode;
+    const s = slotsMap[code] || {};
+    const groupCount = Number(s.groupCount || 0);
+    const groupCap = getEffectiveGroupCap(s);
+    const inputVal = groupCap !== null ? groupCap : groupCount;
+    const ended = s.forceEnded === true;
+    const isFull = groupCap !== null && groupCount >= groupCap;
+
+    const li = document.createElement("li");
+    li.className = "slot-row-item";
+    li.innerHTML = `
+      <div class="row-between">
+        <strong>${formatSlotLabel(code, s.label || def.label)}</strong>
+        <span class="muted">現在 ${groupCount} / 上限 ${groupCap !== null ? groupCap : "未設定"}（${ended ? "終了" : isFull ? "満枠" : "通常"}）</span>
+      </div>
+      <div class="slot-controls">
+        <div class="step-group">
+          <button type="button" class="btn-sub btn-sm" data-step-down="${code}" aria-label="減らす">↓</button>
+          <input type="number" class="input input-sm" min="${groupCount}" value="${inputVal}" data-group-input="${code}" />
+          <button type="button" class="btn-sub btn-sm" data-step-up="${code}" aria-label="増やす">↑</button>
+          <button type="button" class="btn-primary btn-sm" data-save-group="${code}">保存</button>
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn-warn btn-sm" data-end-btn="${code}">終了</button>
+          <button type="button" class="btn-sub btn-sm" data-release-btn="${code}">解除</button>
+        </div>
+      </div>
+    `;
+    ul.appendChild(li);
+  }
+}
+
+function stepGroupCountInput(code, delta) {
+  const input = document.querySelector(`input[data-group-input="${code}"]`);
+  if (!input) return;
+  const minVal = Math.max(0, Number(input.min || 0));
+  const current = Math.max(minVal, Number(input.value || minVal));
+  input.value = String(Math.max(minVal, current + delta));
+}
+
+async function saveSlotGroupCount(code) {
+  const input = document.querySelector(`input[data-group-input="${code}"]`);
+  const nextCap = Number(input?.value);
+  if (Number.isNaN(nextCap) || nextCap < 0) {
+    throw new Error("0以上の数値を入力してください");
+  }
+  const rounded = Math.floor(nextCap);
+
+  const slotRef = doc(db, "timeSlots", code);
+  const snap = await getDoc(slotRef);
+  const currentGroups = Number(snap.exists() ? snap.data().groupCount || 0 : 0);
+
+  if (rounded < currentGroups) {
+    if (input) input.value = String(currentGroups);
+    throw new Error(`現在のグループ数（${currentGroups}）未満にはできません`);
+  }
+
+  await setDoc(slotRef, { groupCap: rounded }, { merge: true });
+  setBanner("ok", `${formatSlotLabel(code)} グループ上限 ${rounded} 保存`);
+}
+
+async function setSlotForceEnded(code, forceEnded) {
+  await setDoc(doc(db, "timeSlots", code), { forceEnded }, { merge: true });
+  setBanner("ok", `${formatSlotLabel(code)} ${forceEnded ? "終了" : "解除"}`);
+}
+
+// 管理者 - 集計（入場した人数とグループ数・招待券含む・3日目招待券は除外）
+function startStatsSlotListener() {
+  if (unsubSlotsStats) unsubSlotsStats();
+  unsubSlotsStats = onSnapshot(collection(db, "tickets"), (snap) => {
+    let enteredPeople = 0;
+    const enteredGroupKeys = new Set();
+
+    snap.forEach((d) => {
+      const x = d.data();
+      if (x.ticketType === "invitation" && x.slotCode === "D3_DAY3") {
+        return;
+      }
+
+      const isCounted =
+        x.status === "entered" ||
+        x.status === "re_entered" ||
+        (x.ticketType === "invitation" && x.status === "used");
+
+      if (!isCounted) return;
+
+      enteredPeople += 1;
+      if (x.groupDocId) {
+        enteredGroupKeys.add(`g:${x.groupDocId}`);
+      } else {
+        enteredGroupKeys.add(`t:${d.id}`);
+      }
+    });
+
+    document.getElementById("stat-used").textContent = String(enteredPeople);
+    document.getElementById("stat-groups").textContent = String(enteredGroupKeys.size);
+  });
+}
+
+// 管理者 - 招待券
+function renderInviteUI() {
+  const el = document.getElementById("admin-invite-info");
+  if (inviteItems.length === 0) {
+    el.textContent = "招待券QRを読み込んでください";
+    return;
+  }
+  const first = inviteItems[0].data;
+  const isDay3 = first.slotCode === "D3_DAY3";
+  const slotText = formatSlotLabel(first.slotCode, first.slotLabel);
+  el.textContent = isDay3
+    ? `3日目: ${first.ticketNo || inviteItems[0].ticketId}`
+    : `${slotText}: ${inviteItems.length} / 4人`;
+}
+
+async function onAdminInviteScan(ticketId, data) {
+  if (data.ticketType !== "invitation") {
+    throw new Error("招待券ではありません");
+  }
+  if (data.status !== "invalid") {
+    throw new Error(`処理済みです（${data.status}）`);
+  }
+  if (inviteItems.some((x) => x.ticketId === ticketId)) {
+    return;
+  }
+
+  if (data.slotCode === "D3_DAY3") {
+    inviteItems = [{ ticketId, data }];
+    renderInviteUI();
+    setBanner("ok", "3日目招待券を読み込みました");
+    return;
+  }
+
+  if (inviteItems.some((x) => x.data.slotCode === "D3_DAY3")) {
+    throw new Error("3日目と他日は混ぜられません");
+  }
+  if (inviteItems.length >= 4) {
+    throw new Error("最大4人までです");
+  }
+  if (inviteItems.length > 0 && inviteItems[0].data.slotCode !== data.slotCode) {
+    throw new Error("同じ枠の招待券を読み込んでください");
+  }
+
+  inviteItems.push({ ticketId, data });
+  renderInviteUI();
+  setBanner("ok", `${inviteItems.length}人目を追加しました`);
+}
+
+async function commitInvite() {
+  if (inviteItems.length === 0) {
+    throw new Error("招待券がありません");
+  }
+  const items = [...inviteItems];
+  const isDay3 = items[0].data.slotCode === "D3_DAY3";
+  const stamp = formatCompactTimestamp();
+
+  await runTransaction(db, async (tx) => {
+    if (isDay3) {
+      const tRef = doc(db, "tickets", items[0].ticketId);
+      const tSnap = await tx.get(tRef);
+      if (!tSnap.exists() || tSnap.data().status !== "invalid") {
+        throw new Error("招待券の状態が不正です");
+      }
+      const tData = tSnap.data();
+      tx.update(tRef, {
+        status: "active",
+        history: appendHistoryEntry(tData.history, "active", stamp),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const ticketEntries = [];
+      for (const it of items) {
+        const tRef = doc(db, "tickets", it.ticketId);
+        const tSnap = await tx.get(tRef);
+        if (!tSnap.exists() || tSnap.data().status !== "invalid") {
+          throw new Error("招待券の状態が不正です");
+        }
+        ticketEntries.push({ tRef, tData: tSnap.data() });
+      }
+
+      const slotCode = items[0].data.slotCode;
+      const gRef = doc(collection(db, "groups"));
+      tx.set(gRef, {
+        ticketIds: items.map((x) => x.ticketId),
+        slotCode,
+        slotLabel: formatSlotLabel(slotCode, items[0].data.slotLabel),
+        peopleCount: items.length,
+        ticketType: "invitation",
+        createdAt: serverTimestamp(),
+      });
+      for (const { tRef, tData } of ticketEntries) {
+        tx.update(tRef, {
+          status: "active",
+          groupDocId: gRef.id,
+          history: appendHistoryEntry(tData.history, "active", stamp),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  });
+
+  inviteItems = [];
+  renderInviteUI();
+  setBanner("ok", "招待券を登録しました");
+}
+
+// イベント
+document.getElementById("btn-back-role").addEventListener("click", showRoleMenu);
+
+document.getElementById("btn-admin-unlock").addEventListener("click", unlockAdmin);
+document.getElementById("admin-pass-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    unlockAdmin();
+  }
+});
+
+document.querySelectorAll(".role-btn").forEach((btn) => {
+  btn.addEventListener("click", () => selectRole(btn.dataset.role));
+});
+
+document.getElementById("btn-clear-work").addEventListener("click", () => {
+  resetWorkState();
+  setBanner("idle", "通知なし");
+});
+
+bindSlideConfirm("slide-track", "slide-thumb", "slide-label", async () => {
+  if (currentRole === "reception") await commitReception();
+  else if (currentRole === "entry") await commitEntry({ forceLost: false });
+  else if (currentRole === "reentry") await commitReentry({ forceLost: false });
+});
+
+bindSlideConfirm("lost-slide-track", "lost-slide-thumb", "lost-slide-label", async () => {
+  if (currentRole === "entry") await commitEntry({ forceLost: true });
+  else if (currentRole === "reentry") await commitReentry({ forceLost: true });
+});
+
+bindSlideConfirm("admin-slide-track", "admin-slide-thumb", "admin-slide-label", async () => {
+  if (adminManageMode === "merge") {
+    await mergeIntoSelectedGroup();
+  } else if (adminManageMode === "revert") {
+    await revertTicketToInvalid();
+  }
+});
+
+bindSlideConfirm("invite-slide-track", "invite-slide-thumb", "invite-slide-label", async () => {
+  await commitInvite();
+});
+
+document.getElementById("btn-revert-single").addEventListener("click", () => {
+  revertScope = "single";
+  syncAdminManageView();
+});
+
+document.getElementById("btn-revert-group").addEventListener("click", () => {
+  revertScope = "group";
+  syncAdminManageView();
+});
+
+document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchAdminTab(btn.dataset.adminTab));
+});
+
+document.getElementById("btn-cancel-manage").addEventListener("click", () => {
+  resetAdminManageState();
+  setBanner("idle", "通知なし");
+});
+
+document.getElementById("btn-slot-d1").addEventListener("click", () => {
+  slotDayView = "day1";
+  document.getElementById("btn-slot-d1").classList.add("active");
+  document.getElementById("btn-slot-d2").classList.remove("active");
+  startSlotControlListener();
+});
+
+document.getElementById("btn-slot-d2").addEventListener("click", () => {
+  slotDayView = "day2";
+  document.getElementById("btn-slot-d2").classList.add("active");
+  document.getElementById("btn-slot-d1").classList.remove("active");
+  startSlotControlListener();
+});
+
+document.getElementById("admin-slot-list").addEventListener("click", async (e) => {
+  try {
+    const downCode = e.target.dataset.stepDown;
+    if (downCode) {
+      stepGroupCountInput(downCode, -1);
+      return;
+    }
+    const upCode = e.target.dataset.stepUp;
+    if (upCode) {
+      stepGroupCountInput(upCode, 1);
+      return;
+    }
+    const saveCode = e.target.dataset.saveGroup;
+    if (saveCode) {
+      await saveSlotGroupCount(saveCode);
+      return;
+    }
+    const endCode = e.target.dataset.endBtn;
+    if (endCode) {
+      await setSlotForceEnded(endCode, true);
+      return;
+    }
+    const releaseCode = e.target.dataset.releaseBtn;
+    if (releaseCode) {
+      await setSlotForceEnded(releaseCode, false);
+    }
+  } catch (err) {
+    setBanner("err", err.message || "保存に失敗しました");
+  }
+});
+
+document.getElementById("btn-refresh-stats").addEventListener("click", () => {
+  startStatsSlotListener();
+  setBanner("ok", "集計を更新しました");
+});
