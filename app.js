@@ -10,7 +10,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const QR_SECRET = "HSFS2027_QR_SECRET_KEY";
-const ADMIN_PASSWORD = "327923"; // 運用するパスワードに変更してください
+const ADMIN_PASSWORD = "327923";
 const TOTAL_ID_LENGTH = 50;
 const SLOTS_PER_DAY1 = 16;
 const SLOTS_PER_DAY2 = 24;
@@ -62,22 +62,27 @@ let inviteSlotCode = null;
 const scanAudio = new Audio("./scansound.mp3");
 scanAudio.preload = "auto";
 
+const confirmAudio = new Audio("./ninsho.mp3");
+confirmAudio.preload = "auto";
+
 function unlockAudio() {
-  try {
-    scanAudio.muted = true;
-    const p = scanAudio.play();
-    if (p && typeof p.then === "function") {
-      p.then(() => {
-        scanAudio.pause();
-        scanAudio.currentTime = 0;
-        scanAudio.muted = false;
-      }).catch(() => {
-        scanAudio.muted = false;
-      });
-    } else {
-      scanAudio.muted = false;
-    }
-  } catch (_) {}
+  for (const audio of [scanAudio, confirmAudio]) {
+    try {
+      audio.muted = true;
+      const p = audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.muted = false;
+        }).catch(() => {
+          audio.muted = false;
+        });
+      } else {
+        audio.muted = false;
+      }
+    } catch (_) {}
+  }
 }
 
 function playScanSound() {
@@ -85,6 +90,17 @@ function playScanSound() {
     scanAudio.muted = false;
     scanAudio.currentTime = 0;
     const p = scanAudio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function playConfirmSound() {
+  try {
+    confirmAudio.muted = false;
+    confirmAudio.currentTime = 0;
+    const p = confirmAudio.play();
     if (p && typeof p.catch === "function") {
       p.catch(() => {});
     }
@@ -991,6 +1007,7 @@ async function commitReception() {
     });
   });
 
+  playConfirmSound();
   resetWorkState();
   setBanner("ok", `受付完了（${addCount}人）`);
 }
@@ -1080,6 +1097,7 @@ async function commitEntry({ forceLost = false } = {}) {
     }
   });
 
+  playConfirmSound();
   resetWorkState();
   setBanner("ok", forceLost ? "紛失対応で入場完了" : "入場完了");
 }
@@ -1162,6 +1180,7 @@ async function commitReentry({ forceLost = false } = {}) {
     }
   });
 
+  playConfirmSound();
   resetWorkState();
   setBanner("ok", forceLost ? "紛失対応で再入場許可" : "再入場を許可しました");
 }
@@ -1314,6 +1333,7 @@ async function revertTicketToInvalid() {
     }
   });
 
+  playConfirmSound();
   resetAdminManageState();
   setBanner("ok", doWholeGroup ? "グループ全員を受付前に戻しました" : "このチケットを受付前に戻しました");
 }
@@ -1382,6 +1402,7 @@ async function mergeIntoSelectedGroup() {
     });
   });
 
+  playConfirmSound();
   resetAdminManageState();
   setBanner("ok", "グループに組み込みました");
 }
@@ -1655,6 +1676,7 @@ async function commitInvite() {
     }
   });
 
+  playConfirmSound();
   inviteItems = [];
   renderInviteUI();
   setBanner(
