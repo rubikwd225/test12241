@@ -65,8 +65,11 @@ scanAudio.preload = "auto";
 const confirmAudio = new Audio("./ninsho.mp3");
 confirmAudio.preload = "auto";
 
+const errorAudio = new Audio("./error.mp3");
+errorAudio.preload = "auto";
+
 function unlockAudio() {
-  for (const audio of [scanAudio, confirmAudio]) {
+  for (const audio of [scanAudio, confirmAudio, errorAudio]) {
     try {
       audio.muted = true;
       const p = audio.play();
@@ -101,6 +104,17 @@ function playConfirmSound() {
     confirmAudio.muted = false;
     confirmAudio.currentTime = 0;
     const p = confirmAudio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function playErrorSound() {
+  try {
+    errorAudio.muted = false;
+    errorAudio.currentTime = 0;
+    const p = errorAudio.play();
     if (p && typeof p.catch === "function") {
       p.catch(() => {});
     }
@@ -211,12 +225,17 @@ function restoreSessionState() {
 
 const STATUS_JP = {
   invalid: "受付前",
-  active: "受付",
-  entered: "入場",
+  active: "受付済み",
+  entered: "入場済み",
   re_entry_allowed: "再入場許可",
-  re_entered: "再入場",
+  re_entered: "再入場済み",
   used: "使用済み",
 };
+
+function formatStatusJp(status) {
+  if (!status) return "不明";
+  return STATUS_JP[status] || status;
+}
 
 function formatCompactTimestamp(date = new Date()) {
   const mm = String(date.getMonth() + 1).padStart(2, "0");
@@ -262,7 +281,7 @@ function parseHistoryEntries(historyStr) {
           ? "re_entered"
           : rawKey;
       return {
-        label: STATUS_JP[normalizedKey] || normalizedKey,
+        label: formatStatusJp(normalizedKey),
         timeText: formatCompactStampToJp(stamp),
       };
     });
@@ -294,15 +313,15 @@ export async function makeQrId50(num) {
 
 export async function verifyAndGetQrDocId(qrId) {
   if (typeof qrId !== "string" || qrId.length !== TOTAL_ID_LENGTH) {
-    throw new Error("50文字のQRではありません");
+    throw new Error("50文字のQRコードではありません。");
   }
   const prefix = qrId.slice(0, 4);
   if (!/^\d{4}$/.test(prefix)) {
-    throw new Error("QR番号が不正です");
+    throw new Error("QRコードの番号が正しくありません。");
   }
   const expected = await makeQrId50(Number(prefix));
   if (expected !== qrId) {
-    throw new Error("QR署名が一致しません");
+    throw new Error("QRコードの署名が一致しません。");
   }
   return qrId;
 }
@@ -458,7 +477,8 @@ function bindSlideConfirm(trackId, thumbId, labelId, onComplete) {
       try {
         await onComplete();
       } catch (err) {
-        setBanner("err", err.message || "確定に失敗しました");
+        playErrorSound();
+        setBanner("err", err.message || "確定処理に失敗しました。");
       } finally {
         resetThumb();
       }
@@ -599,6 +619,40 @@ function renderHistoryList(historyStr) {
   });
 }
 
+function renderTicketDetailList(ticketId = "", data = null) {
+  const detailEl = document.getElementById("admin-ticket-detail");
+  if (!detailEl) return;
+
+  detailEl.innerHTML = "";
+  const ul = document.createElement("ul");
+  ul.className = "detail-bullet-list";
+
+  if (!data) {
+    const li = document.createElement("li");
+    li.textContent = "QRコードを読み込んでください。";
+    ul.appendChild(li);
+    detailEl.appendChild(ul);
+    return;
+  }
+
+  const slotText = formatSlotLabel(data.slotCode, data.slotLabel);
+  const ticketNumText = data.ticketNo || (ticketId ? ticketId.slice(0, 4) : "-");
+  const rows = [
+    `チケット番号: ${ticketNumText}`,
+    `状態: ${formatStatusJp(data.status)}`,
+    `時間枠: ${slotText}`,
+    `グループ番号: ${data.groupDocId || "なし"}`,
+  ];
+
+  rows.forEach((text) => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    ul.appendChild(li);
+  });
+
+  detailEl.appendChild(ul);
+}
+
 function syncAdminManageView() {
   const revertBox = document.getElementById("revert-scope-box");
   const btnRevertGroup = document.getElementById("btn-revert-group");
@@ -623,8 +677,8 @@ function syncAdminManageView() {
       mergeInfo.textContent = `組込先グループ: ${mergeTargetGroup.id}（現在${mergeTargetGroup.peopleCount}人 / ${slotText}）`;
       slideLabel.textContent = "スライドしてグループ組込";
     } else {
-      mergeInfo.textContent = "組み込みモード：3人以下のグループQRをスキャンしてください";
-      slideLabel.textContent = "3人以下グループ読込後にスライド";
+      mergeInfo.textContent = "組み込みモード：3人以下かつ受付済みのグループQRをスキャンしてください";
+      slideLabel.textContent = "対象グループ読込後にスライド";
     }
   } else if (adminManageMode === "revert") {
     mergeInfo.textContent = "";
@@ -651,7 +705,7 @@ function resetAdminManageState() {
   adminManageMode = null;
   revertScope = "single";
   mergeTargetGroup = null;
-  document.getElementById("admin-ticket-detail").textContent = "QRを読み込んでください";
+  renderTicketDetailList("", null);
   document.getElementById("admin-history-list").innerHTML = "";
   syncAdminManageView();
 }
@@ -677,11 +731,13 @@ function unlockAdmin() {
   const passInput = document.getElementById("admin-pass-input");
   const entered = (passInput?.value || "").trim();
   if (!entered) {
-    setBanner("err", "パスワードを入力してください");
+    playErrorSound();
+    setBanner("err", "パスワードを入力してください。");
     return;
   }
   if (entered !== ADMIN_PASSWORD) {
-    setBanner("err", "パスワードが違います");
+    playErrorSound();
+    setBanner("err", "パスワードが間違っています。");
     return;
   }
   adminUnlocked = true;
@@ -772,37 +828,8 @@ function switchAdminTab(tab) {
 function renderLostPanel() {
   const lostPanel = document.getElementById("lost-panel");
   const checksEl = document.getElementById("lost-member-checks");
-  checksEl.innerHTML = "";
-
-  if (
-    currentGroupDoc &&
-    Number(currentGroupDoc.peopleCount || 1) >= 2 &&
-    scannedEntryTickets.length < Number(currentGroupDoc.peopleCount || 1)
-  ) {
-    const memberIds = currentGroupDoc.ticketIds || [];
-    const scannedIds = new Set(scannedEntryTickets.map((x) => x.ticketId));
-    const missingIds = memberIds.filter((id) => !scannedIds.has(id));
-
-    lostPanel.classList.remove("hidden");
-    missingIds.forEach((mId, idx) => {
-      const row = document.createElement("label");
-      row.className = "lost-check-row";
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.checked = lostTicketIds.has(mId);
-      cb.addEventListener("change", () => {
-        if (cb.checked) lostTicketIds.add(mId);
-        else lostTicketIds.delete(mId);
-      });
-      const txt = document.createElement("span");
-      txt.textContent = `未読取 ${idx + 1}（${mId.slice(0, 4)}）を紛失扱い`;
-      row.appendChild(cb);
-      row.appendChild(txt);
-      checksEl.appendChild(row);
-    });
-  } else {
-    lostPanel.classList.add("hidden");
-  }
+  if (checksEl) checksEl.innerHTML = "";
+  if (lostPanel) lostPanel.classList.add("hidden");
 }
 
 function renderWorkPanel() {
@@ -821,7 +848,7 @@ function renderWorkPanel() {
       li.textContent = `${item.data.ticketNo || item.ticketId.slice(0, 4)} (${formatSlotLabel(item.data.slotCode, item.data.slotLabel)})`;
       listEl.appendChild(li);
     });
-    document.getElementById("lost-panel").classList.add("hidden");
+    renderLostPanel();
   } else if (currentRole === "entry") {
     const needed = currentGroupDoc?.peopleCount || 1;
     titleEl.textContent = "入場確定";
@@ -833,7 +860,7 @@ function renderWorkPanel() {
       : `${scannedEntryTickets.length}枚`;
     scannedEntryTickets.forEach((t) => {
       const li = document.createElement("li");
-      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${t.data.status}]`;
+      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${formatStatusJp(t.data.status)}]`;
       listEl.appendChild(li);
     });
     renderLostPanel();
@@ -845,7 +872,7 @@ function renderWorkPanel() {
       : `${scannedEntryTickets.length}枚`;
     scannedEntryTickets.forEach((t) => {
       const li = document.createElement("li");
-      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${t.data.status}]`;
+      li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${formatStatusJp(t.data.status)}]`;
       listEl.appendChild(li);
     });
     renderLostPanel();
@@ -864,11 +891,13 @@ async function handleScan(rawQr) {
   lastScanAt = now;
 
   if (!currentRole) {
-    setBanner("err", "先にロールを選んでください");
+    playErrorSound();
+    setBanner("err", "先に担当ロールを選択してください。");
     return;
   }
   if (currentRole === "admin" && !adminUnlocked) {
-    setBanner("err", "先に管理者パスワードを解除してください");
+    playErrorSound();
+    setBanner("err", "先に管理者パスワードを入力して解除してください。");
     return;
   }
 
@@ -877,7 +906,7 @@ async function handleScan(rawQr) {
     const docId = await verifyAndGetQrDocId(qr);
     const tSnap = await getDoc(doc(db, "tickets", docId));
     if (!tSnap.exists()) {
-      throw new Error("未登録のチケットです");
+      throw new Error("未登録のチケットです。");
     }
     const ticketData = tSnap.data();
 
@@ -900,7 +929,8 @@ async function handleScan(rawQr) {
       }
     }
   } catch (err) {
-    setBanner("err", err.message || "読取エラー");
+    playErrorSound();
+    setBanner("err", err.message || "読み取りエラーが発生しました。");
   } finally {
     scanBusy = false;
   }
@@ -909,27 +939,29 @@ async function handleScan(rawQr) {
 // ① 受付
 async function onReceptionScan(ticketId, data) {
   if (data.ticketType !== "normal") {
-    throw new Error("一般券のみ受付できます");
+    throw new Error("この機能は一般チケットのみ対象です。");
   }
   if (data.status !== "invalid") {
-    throw new Error(`受付前ではありません（${data.status}）`);
+    throw new Error(`このチケットは${formatStatusJp(data.status)}のため受付できません。`);
   }
   if (!data.slotCode) {
-    throw new Error("時間枠が未設定です");
+    throw new Error("このチケットには時間枠が設定されていません。");
   }
   if (receptionItems.length >= 4) {
-    throw new Error("最大4人までです");
+    throw new Error("一度に受付できるのは最大4人までです。");
   }
   if (receptionItems.some((x) => x.ticketId === ticketId)) {
     return;
   }
   if (receptionSlotCode && receptionSlotCode !== data.slotCode) {
-    throw new Error(`別枠（${formatSlotLabel(data.slotCode, data.slotLabel)}）は追加できません`);
+    throw new Error(
+      `別の時間枠（${formatSlotLabel(data.slotCode, data.slotLabel)}）のチケットは追加できません。`
+    );
   }
 
   const slotSnap = await getDoc(doc(db, "timeSlots", data.slotCode));
   if (!slotSnap.exists() || isSlotClosed(slotSnap.data())) {
-    throw new Error("グループ上限到達または終了のため登録できません");
+    throw new Error("グループ上限に達しているか、受付終了の時間枠のため登録できません。");
   }
 
   if (!receptionSlotCode) {
@@ -942,7 +974,7 @@ async function onReceptionScan(ticketId, data) {
 
 async function commitReception() {
   if (receptionItems.length === 0 || !receptionSlotCode) {
-    throw new Error("チケットがありません");
+    throw new Error("受付対象のチケットがありません。");
   }
   const itemsCopy = [...receptionItems];
   const slotCode = receptionSlotCode;
@@ -953,7 +985,7 @@ async function commitReception() {
     const slotRef = doc(db, "timeSlots", slotCode);
     const slotSnap = await tx.get(slotRef);
     if (!slotSnap.exists()) {
-      throw new Error("時間枠がありません");
+      throw new Error("対象の時間枠が見つかりません。");
     }
     const slotData = slotSnap.data();
     const usedCount = Number(slotData.usedCount || 0);
@@ -963,13 +995,13 @@ async function commitReception() {
     const groupCap = getEffectiveGroupCap(slotData);
 
     if (slotData.forceEnded === true || remaining <= 0) {
-      throw new Error("残り枠数0または終了のため登録できません");
+      throw new Error("残り枠数がないか、終了しているため登録できません。");
     }
     if (groupCap !== null && currentGroups >= groupCap) {
-      throw new Error(`グループ数上限（${groupCap}）に達しているため登録できません`);
+      throw new Error(`グループ数の上限（${groupCap}組）に達しているため登録できません。`);
     }
     if (remaining < addCount) {
-      throw new Error(`残り枠（${remaining}）が足りません`);
+      throw new Error(`残り枠数（${remaining}人）が足りません。`);
     }
 
     const ticketSnaps = [];
@@ -977,7 +1009,7 @@ async function commitReception() {
       const tRef = doc(db, "tickets", it.ticketId);
       const tSnap = await tx.get(tRef);
       if (!tSnap.exists() || tSnap.data().status !== "invalid" || tSnap.data().slotCode !== slotCode) {
-        throw new Error(`チケット ${it.ticketNo || it.ticketId} の状態が変わっています`);
+        throw new Error(`チケット ${it.ticketNo || it.ticketId} の状態が変更されています。`);
       }
       ticketSnaps.push({ tRef, tData: tSnap.data() });
     }
@@ -1015,7 +1047,7 @@ async function commitReception() {
 // ② 入場
 async function onEntryScan(ticketId, data) {
   if (!["active", "re_entry_allowed"].includes(data.status)) {
-    throw new Error(`入場できません（${data.status}）`);
+    throw new Error(`このチケットは${formatStatusJp(data.status)}のため入場できません。`);
   }
   if (scannedEntryTickets.some((x) => x.ticketId === ticketId)) {
     return;
@@ -1023,15 +1055,15 @@ async function onEntryScan(ticketId, data) {
 
   if (data.groupDocId) {
     if (currentGroupDoc && currentGroupDoc.id !== data.groupDocId) {
-      throw new Error("別のグループです。先にクリアしてください");
+      throw new Error("別のグループのチケットです。先にクリアしてください。");
     }
     if (!currentGroupDoc) {
       const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
-      if (!gSnap.exists()) throw new Error("グループが見つかりません");
+      if (!gSnap.exists()) throw new Error("所属グループが見つかりません。");
       currentGroupDoc = { id: gSnap.id, ...gSnap.data() };
     }
   } else if (currentGroupDoc) {
-    throw new Error("同じグループのチケットを続けてください");
+    throw new Error("同じグループのチケットを続けて読み込んでください。");
   }
 
   scannedEntryTickets.push({ ticketId, data });
@@ -1041,7 +1073,7 @@ async function onEntryScan(ticketId, data) {
 
 async function commitEntry({ forceLost = false } = {}) {
   if (scannedEntryTickets.length === 0) {
-    throw new Error("チケットがありません");
+    throw new Error("入場対象のチケットがありません。");
   }
   const stamp = formatCompactTimestamp();
 
@@ -1049,12 +1081,12 @@ async function commitEntry({ forceLost = false } = {}) {
     if (currentGroupDoc) {
       const gRef = doc(db, "groups", currentGroupDoc.id);
       const gSnap = await tx.get(gRef);
-      if (!gSnap.exists()) throw new Error("グループがありません");
+      if (!gSnap.exists()) throw new Error("グループが見つかりません。");
       const gData = gSnap.data();
       const needed = Number(gData.peopleCount || 1);
 
       if (!forceLost && scannedEntryTickets.length < needed) {
-        throw new Error(`${needed}人揃っていません（現在${scannedEntryTickets.length}人）`);
+        throw new Error(`グループの人数（${needed}人）が揃っていません（現在${scannedEntryTickets.length}人）。`);
       }
 
       const memberIds = gData.ticketIds || scannedEntryTickets.map((x) => x.ticketId);
@@ -1083,7 +1115,7 @@ async function commitEntry({ forceLost = false } = {}) {
       const single = scannedEntryTickets[0];
       const tRef = doc(db, "tickets", single.ticketId);
       const tSnap = await tx.get(tRef);
-      if (!tSnap.exists()) throw new Error("チケットがありません");
+      if (!tSnap.exists()) throw new Error("チケットが見つかりません。");
       const tData = tSnap.data();
       const isInvite = tData.ticketType === "invitation";
       const nextStatus =
@@ -1105,7 +1137,7 @@ async function commitEntry({ forceLost = false } = {}) {
 // ③ 再入場許可
 async function onReentryScan(ticketId, data) {
   if (!["entered", "re_entered", "used"].includes(data.status)) {
-    throw new Error(`対象外です（${data.status}）`);
+    throw new Error(`このチケットは${formatStatusJp(data.status)}のため再入場許可の対象外です。`);
   }
   if (scannedEntryTickets.some((x) => x.ticketId === ticketId)) {
     return;
@@ -1113,11 +1145,11 @@ async function onReentryScan(ticketId, data) {
 
   if (data.groupDocId) {
     if (currentGroupDoc && currentGroupDoc.id !== data.groupDocId) {
-      throw new Error("別のグループです。先にクリアしてください");
+      throw new Error("別のグループのチケットです。先にクリアしてください。");
     }
     if (!currentGroupDoc) {
       const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
-      if (!gSnap.exists()) throw new Error("グループが見つかりません");
+      if (!gSnap.exists()) throw new Error("所属グループが見つかりません。");
       currentGroupDoc = { id: gSnap.id, ...gSnap.data() };
     }
   }
@@ -1129,7 +1161,7 @@ async function onReentryScan(ticketId, data) {
 
 async function commitReentry({ forceLost = false } = {}) {
   if (scannedEntryTickets.length === 0) {
-    throw new Error("チケットがありません");
+    throw new Error("再入場対象のチケットがありません。");
   }
   const stamp = formatCompactTimestamp();
 
@@ -1137,12 +1169,12 @@ async function commitReentry({ forceLost = false } = {}) {
     if (currentGroupDoc) {
       const gRef = doc(db, "groups", currentGroupDoc.id);
       const gSnap = await tx.get(gRef);
-      if (!gSnap.exists()) throw new Error("グループがありません");
+      if (!gSnap.exists()) throw new Error("グループが見つかりません。");
       const gData = gSnap.data();
       const needed = Number(gData.peopleCount || 1);
 
       if (!forceLost && scannedEntryTickets.length < needed) {
-        throw new Error(`${needed}人揃っていません`);
+        throw new Error(`グループの人数（${needed}人）が揃っていません。`);
       }
 
       const memberIds = gData.ticketIds || [];
@@ -1169,7 +1201,7 @@ async function commitReentry({ forceLost = false } = {}) {
     } else {
       const tRef = doc(db, "tickets", scannedEntryTickets[0].ticketId);
       const tSnap = await tx.get(tRef);
-      if (!tSnap.exists()) throw new Error("チケットがありません");
+      if (!tSnap.exists()) throw new Error("チケットが見つかりません。");
       const tData = tSnap.data();
 
       tx.update(tRef, {
@@ -1187,25 +1219,50 @@ async function commitReentry({ forceLost = false } = {}) {
 
 // ④ 管理者 - 管理
 async function onAdminManageScan(ticketId, data) {
-  if (inspectedTicket && adminManageMode === "merge" && data.groupDocId) {
-    const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
-    if (gSnap.exists()) {
-      const gData = gSnap.data();
-      const cnt = Number(gData.peopleCount || 0);
-      const srcSlot = inspectedTicket.data.slotCode || "";
-      const dstSlot = gData.slotCode || "";
-      if (srcSlot && dstSlot && srcSlot !== dstSlot) {
+  if (inspectedTicket && adminManageMode === "merge") {
+    const baseSlot = inspectedTicket.data.slotCode || "";
+    const scannedSlot = data.slotCode || "";
+
+    if (data.groupDocId) {
+      if (data.status !== "active") {
         throw new Error(
-          `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）`
+          `受付済みのグループにのみ組み込めます（現在の状態: ${formatStatusJp(data.status)}）。`
         );
       }
-      if (cnt >= 1 && cnt <= 3) {
+
+      const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
+      if (gSnap.exists()) {
+        const gData = gSnap.data();
+        const cnt = Number(gData.peopleCount || 0);
+        const dstSlot = gData.slotCode || "";
+        if (baseSlot && dstSlot && baseSlot !== dstSlot) {
+          throw new Error(
+            `時間枠が一致しません（対象チケット: ${formatSlotLabel(baseSlot)} / グループ: ${formatSlotLabel(dstSlot)}）。`
+          );
+        }
+        if (cnt < 1 || cnt > 3) {
+          throw new Error("3人以下のグループにのみ組み込めます。");
+        }
+
+        const memberIds = gData.ticketIds || [];
+        for (const mId of memberIds) {
+          const mSnap = await getDoc(doc(db, "tickets", mId));
+          if (!mSnap.exists() || mSnap.data().status !== "active") {
+            throw new Error("グループ内に受付済み以外のチケットがあるため組み込めません。");
+          }
+        }
+
         mergeTargetGroup = { id: gSnap.id, ...gData };
         syncAdminManageView();
         setBanner("ok", "組込先グループを選択しました");
         return;
       }
-      throw new Error("3人以下のグループのみ選択できます");
+    } else if (!mergeTargetGroup) {
+      if (baseSlot && scannedSlot && baseSlot !== scannedSlot) {
+        throw new Error(
+          `別の時間枠のチケットです（元: ${formatSlotLabel(baseSlot)} / 読取: ${formatSlotLabel(scannedSlot)}）。`
+        );
+      }
     }
   }
 
@@ -1219,21 +1276,24 @@ async function onAdminManageScan(ticketId, data) {
     adminManageMode = "revert";
   }
 
-  const slotText = formatSlotLabel(data.slotCode, data.slotLabel);
-  document.getElementById("admin-ticket-detail").textContent =
-    `番号: ${data.ticketNo || "-"} / 状態: ${STATUS_JP[data.status] || data.status} / 枠: ${slotText} / グループ: ${data.groupDocId || "なし"}`;
+  renderTicketDetailList(ticketId, data);
   renderHistoryList(data.history || "");
   syncAdminManageView();
-  setBanner("ok", adminManageMode === "merge" ? "組み込みモード（グループQRを読込）" : "受付前に戻すモード");
+  setBanner(
+    "ok",
+    adminManageMode === "merge"
+      ? "組み込みモード（3人以下かつ受付済みのグループQRを読込）"
+      : "受付前に戻すモード"
+  );
 }
 
 async function revertTicketToInvalid() {
   if (!inspectedTicket) {
-    throw new Error("先にQRを読み込んでください");
+    throw new Error("先にチケットのQRコードを読み込んでください。");
   }
   const { ticketId, data } = inspectedTicket;
   if (data.status === "invalid") {
-    throw new Error("すでに受付前です");
+    throw new Error("このチケットはすでに受付前です。");
   }
 
   const groupId = data.groupDocId || null;
@@ -1282,7 +1342,7 @@ async function revertTicketToInvalid() {
     } else {
       const tRef = doc(db, "tickets", ticketId);
       const tSnap = await tx.get(tRef);
-      if (!tSnap.exists()) throw new Error("チケットがありません");
+      if (!tSnap.exists()) throw new Error("チケットが見つかりません。");
       const tData = tSnap.data();
       const prevStatus = tData.status;
       const slotCode = tData.slotCode;
@@ -1340,20 +1400,20 @@ async function revertTicketToInvalid() {
 
 async function mergeIntoSelectedGroup() {
   if (!inspectedTicket || inspectedTicket.data.status !== "invalid") {
-    throw new Error("受付前のQRを先に読み込んでください");
+    throw new Error("先に受付前のチケットのQRコードを読み込んでください。");
   }
   if (!mergeTargetGroup) {
-    throw new Error("組込先の3人以下グループQRを読み込んでください");
+    throw new Error("組み込み先の3人以下かつ受付済みのグループQRコードを読み込んでください。");
   }
   if (Number(mergeTargetGroup.peopleCount || 0) > 3) {
-    throw new Error("3人以下のグループにのみ組み込めます");
+    throw new Error("3人以下のグループにのみ組み込めます。");
   }
 
   const srcSlot = inspectedTicket.data.slotCode || "";
   const dstSlot = mergeTargetGroup.slotCode || "";
   if (srcSlot && dstSlot && srcSlot !== dstSlot) {
     throw new Error(
-      `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）`
+      `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）。`
     );
   }
 
@@ -1364,17 +1424,25 @@ async function mergeIntoSelectedGroup() {
   await runTransaction(db, async (tx) => {
     const gRef = doc(db, "groups", groupId);
     const gSnap = await tx.get(gRef);
-    if (!gSnap.exists()) throw new Error("グループがありません");
+    if (!gSnap.exists()) throw new Error("グループが見つかりません。");
     const gData = gSnap.data();
     const ids = gData.ticketIds || [];
     if (ids.length > 3 || ids.includes(addTicketId)) {
-      throw new Error("追加できません");
+      throw new Error("3人以下のグループにのみ組み込めます。");
+    }
+
+    for (const mId of ids) {
+      const mRef = doc(db, "tickets", mId);
+      const mSnap = await tx.get(mRef);
+      if (!mSnap.exists() || mSnap.data().status !== "active") {
+        throw new Error("受付済み以外のチケットを含むグループには組み込めません。");
+      }
     }
 
     const tRef = doc(db, "tickets", addTicketId);
     const tSnap = await tx.get(tRef);
     if (!tSnap.exists() || tSnap.data().status !== "invalid") {
-      throw new Error("チケット状態が不正です");
+      throw new Error("追加するチケットの状態が正しくありません。");
     }
     const tData = tSnap.data();
 
@@ -1469,7 +1537,7 @@ async function saveSlotGroupCount(code) {
   const input = document.querySelector(`input[data-group-input="${code}"]`);
   const nextCap = Number(input?.value);
   if (Number.isNaN(nextCap) || nextCap < 0) {
-    throw new Error("0以上の数値を入力してください");
+    throw new Error("0以上の数値を入力してください。");
   }
   const rounded = Math.floor(nextCap);
 
@@ -1479,7 +1547,7 @@ async function saveSlotGroupCount(code) {
 
   if (rounded < currentGroups) {
     if (input) input.value = String(currentGroups);
-    throw new Error(`現在のグループ数（${currentGroups}）未満にはできません`);
+    throw new Error(`現在のグループ数（${currentGroups}組）未満には設定できません。`);
   }
 
   await setDoc(slotRef, { groupCap: rounded }, { merge: true });
@@ -1577,10 +1645,10 @@ function renderInviteUI() {
 
 async function onAdminInviteScan(ticketId, data) {
   if (data.ticketType !== "invitation") {
-    throw new Error("招待券ではありません");
+    throw new Error("このチケットは招待券ではありません。");
   }
   if (data.status !== "invalid") {
-    throw new Error(`処理済みです（${data.status}）`);
+    throw new Error(`この招待券はすでに${formatStatusJp(data.status)}です。`);
   }
   if (inviteItems.some((x) => x.ticketId === ticketId)) {
     return;
@@ -1592,10 +1660,10 @@ async function onAdminInviteScan(ticketId, data) {
 
   if (isDay3) {
     if (selectedMode !== "D3_DAY3" && data.slotCode === "D3_DAY3") {
-      throw new Error("対象を「3日目」にしてから読み込んでください");
+      throw new Error("対象枠を「3日目」に切り替えてから読み込んでください。");
     }
     if (data.slotCode && data.slotCode !== "D3_DAY3") {
-      throw new Error("3日目以外の招待券です");
+      throw new Error("3日目以外の招待券です。");
     }
     inviteSlotCode = "D3_DAY3";
     if (select) select.value = "D3_DAY3";
@@ -1606,13 +1674,13 @@ async function onAdminInviteScan(ticketId, data) {
   }
 
   if (inviteItems.some((x) => x.data.slotCode === "D3_DAY3")) {
-    throw new Error("3日目と1・2日目は混ぜられません");
+    throw new Error("3日目の招待券と1・2日目の招待券は一緒に登録できません。");
   }
   if (inviteItems.length >= 4) {
-    throw new Error("1・2日目は最大4人までです");
+    throw new Error("1・2日目の招待券は最大4人までです。");
   }
   if (data.slotCode && data.slotCode !== selectedMode) {
-    throw new Error(`選択中の枠（${formatSlotLabel(selectedMode)}）と一致しません`);
+    throw new Error(`選択中の枠（${formatSlotLabel(selectedMode)}）と一致しません。`);
   }
 
   inviteSlotCode = selectedMode;
@@ -1623,7 +1691,7 @@ async function onAdminInviteScan(ticketId, data) {
 
 async function commitInvite() {
   if (inviteItems.length === 0) {
-    throw new Error("招待券がありません");
+    throw new Error("登録対象の招待券がありません。");
   }
   const items = [...inviteItems];
   const select = document.getElementById("invite-slot-select");
@@ -1637,7 +1705,7 @@ async function commitInvite() {
       const tRef = doc(db, "tickets", it.ticketId);
       const tSnap = await tx.get(tRef);
       if (!tSnap.exists() || tSnap.data().status !== "invalid") {
-        throw new Error("招待券の状態が不正です");
+        throw new Error("招待券の状態が正しくありません。");
       }
       ticketEntries.push({ tRef, tData: tSnap.data() });
     }
@@ -1808,7 +1876,8 @@ document.getElementById("admin-slot-list").addEventListener("click", async (e) =
       await setSlotForceEnded(releaseCode, false);
     }
   } catch (err) {
-    setBanner("err", err.message || "保存に失敗しました");
+    playErrorSound();
+    setBanner("err", err.message || "設定の保存に失敗しました。");
   }
 });
 
