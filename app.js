@@ -19,6 +19,12 @@ const NORMAL_PER_SLOT = 30;
 const DEBOUNCE_MS = 1400;
 const BANNER_MS = 3500;
 
+const STORAGE_KEYS = {
+  role: "tm_current_role",
+  adminTab: "tm_admin_tab",
+  adminUnlocked: "tm_admin_unlocked",
+};
+
 let currentRole = null;
 let adminUnlocked = false;
 let currentAdminTab = "manage";
@@ -49,7 +55,9 @@ let adminManageMode = null; // "merge" | "revert" | null
 let revertScope = "single"; // "single" | "group"
 let mergeTargetGroup = null;
 
+// 管理者「招待券」状態
 let inviteItems = [];
+let inviteSlotCode = null;
 
 const scanAudio = new Audio("./scansound.mp3");
 scanAudio.preload = "auto";
@@ -81,6 +89,53 @@ function playScanSound() {
       p.catch(() => {});
     }
   } catch (_) {}
+}
+
+function saveSessionState() {
+  try {
+    if (currentRole) {
+      sessionStorage.setItem(STORAGE_KEYS.role, currentRole);
+    } else {
+      sessionStorage.removeItem(STORAGE_KEYS.role);
+    }
+    sessionStorage.setItem(STORAGE_KEYS.adminTab, currentAdminTab);
+    sessionStorage.setItem(STORAGE_KEYS.adminUnlocked, adminUnlocked ? "1" : "0");
+  } catch (_) {}
+}
+
+function restoreSessionState() {
+  try {
+    const savedRole = sessionStorage.getItem(STORAGE_KEYS.role);
+    const savedTab = sessionStorage.getItem(STORAGE_KEYS.adminTab);
+    const savedUnlocked = sessionStorage.getItem(STORAGE_KEYS.adminUnlocked) === "1";
+
+    if (savedTab && ["manage", "slots", "stats", "invite"].includes(savedTab)) {
+      currentAdminTab = savedTab;
+    }
+    adminUnlocked = savedUnlocked;
+
+    if (savedRole && ["reception", "entry", "reentry", "admin"].includes(savedRole)) {
+      currentRole = savedRole;
+      document.getElementById("view-role").classList.remove("active");
+      document.getElementById("btn-back-role").classList.remove("hidden");
+
+      if (savedRole === "admin") {
+        document.getElementById("view-work").classList.remove("active");
+        document.getElementById("view-admin").classList.add("active");
+        syncAdminLockView();
+        if (adminUnlocked) {
+          switchAdminTab(currentAdminTab);
+        }
+      } else {
+        document.getElementById("view-admin").classList.remove("active");
+        document.getElementById("view-work").classList.add("active");
+        renderWorkPanel();
+        updateScannerAndBottomPanels();
+      }
+      return true;
+    }
+  } catch (_) {}
+  return false;
 }
 
 const STATUS_JP = {
@@ -451,6 +506,7 @@ function resetWorkState() {
   lostTicketIds = new Set();
   inviteItems = [];
   renderWorkPanel();
+  renderInviteUI();
 }
 
 function renderHistoryList(historyStr) {
@@ -558,6 +614,7 @@ function unlockAdmin() {
     return;
   }
   adminUnlocked = true;
+  saveSessionState();
   if (passInput) passInput.value = "";
   syncAdminLockView();
   switchAdminTab(currentAdminTab);
@@ -566,8 +623,8 @@ function unlockAdmin() {
 
 async function showRoleMenu() {
   currentRole = null;
-  adminUnlocked = false;
   cameraWanted = false;
+  saveSessionState();
   await stopHtml5Qr();
   stopAllListeners();
   resetWorkState();
@@ -584,10 +641,10 @@ async function showRoleMenu() {
 function selectRole(role) {
   unlockAudio();
   currentRole = role;
-  adminUnlocked = false;
   stopAllListeners();
   resetWorkState();
   resetAdminManageState();
+  saveSessionState();
 
   document.getElementById("view-role").classList.remove("active");
   document.getElementById("btn-back-role").classList.remove("hidden");
@@ -596,6 +653,9 @@ function selectRole(role) {
     document.getElementById("view-work").classList.remove("active");
     document.getElementById("view-admin").classList.add("active");
     syncAdminLockView();
+    if (adminUnlocked) {
+      switchAdminTab(currentAdminTab);
+    }
   } else {
     document.getElementById("view-admin").classList.remove("active");
     document.getElementById("view-work").classList.add("active");
@@ -607,6 +667,7 @@ function selectRole(role) {
 function switchAdminTab(tab) {
   if (!adminUnlocked) return;
   currentAdminTab = tab;
+  saveSessionState();
   if (unsubSlotsStats) {
     unsubSlotsStats();
     unsubSlotsStats = null;
@@ -630,6 +691,7 @@ function switchAdminTab(tab) {
     document.getElementById("admin-tab-stats").classList.remove("hidden");
     startStatsSlotListener();
   } else if (tab === "invite") {
+    populateInviteSlotSelect();
     renderInviteUI();
   }
 
@@ -1394,18 +1456,54 @@ function startStatsSlotListener() {
 }
 
 // 管理者 - 招待券
+function populateInviteSlotSelect() {
+  const select = document.getElementById("invite-slot-select");
+  if (!select) return;
+  const options = [
+    { slotCode: "D3_DAY3", label: "3日目（何枚でも）" },
+    ...DAY1_SLOTS,
+    ...DAY2_SLOTS,
+  ];
+  select.innerHTML = "";
+  for (const s of options) {
+    const opt = document.createElement("option");
+    opt.value = s.slotCode;
+    opt.textContent = s.label;
+    select.appendChild(opt);
+  }
+  if (!inviteSlotCode) {
+    inviteSlotCode = "D3_DAY3";
+  }
+  select.value = inviteSlotCode;
+}
+
 function renderInviteUI() {
   const el = document.getElementById("admin-invite-info");
+  const listEl = document.getElementById("admin-invite-list");
+  const select = document.getElementById("invite-slot-select");
+  if (listEl) listEl.innerHTML = "";
+
   if (inviteItems.length === 0) {
     el.textContent = "招待券QRを読み込んでください";
     return;
   }
-  const first = inviteItems[0].data;
-  const isDay3 = first.slotCode === "D3_DAY3";
-  const slotText = formatSlotLabel(first.slotCode, first.slotLabel);
-  el.textContent = isDay3
-    ? `3日目: ${first.ticketNo || inviteItems[0].ticketId}`
-    : `${slotText}: ${inviteItems.length} / 4人`;
+
+  const activeSlot = inviteSlotCode || (select ? select.value : "D3_DAY3");
+  const isDay3 = activeSlot === "D3_DAY3";
+  if (isDay3) {
+    el.textContent = `3日目招待券: ${inviteItems.length}枚（何枚でも可）`;
+  } else {
+    el.textContent = `${formatSlotLabel(activeSlot)}: ${inviteItems.length} / 4人`;
+  }
+
+  if (listEl) {
+    inviteItems.forEach((item, idx) => {
+      const li = document.createElement("li");
+      const no = item.data.ticketNo || item.ticketId.slice(0, 4);
+      li.textContent = `${idx + 1}. ${no}`;
+      listEl.appendChild(li);
+    });
+  }
 }
 
 async function onAdminInviteScan(ticketId, data) {
@@ -1419,26 +1517,39 @@ async function onAdminInviteScan(ticketId, data) {
     return;
   }
 
-  if (data.slotCode === "D3_DAY3") {
-    inviteItems = [{ ticketId, data }];
+  const select = document.getElementById("invite-slot-select");
+  const selectedMode = inviteSlotCode || (select ? select.value : "D3_DAY3");
+  const isDay3 = selectedMode === "D3_DAY3" || data.slotCode === "D3_DAY3";
+
+  if (isDay3) {
+    if (selectedMode !== "D3_DAY3" && data.slotCode === "D3_DAY3") {
+      throw new Error("対象を「3日目」にしてから読み込んでください");
+    }
+    if (data.slotCode && data.slotCode !== "D3_DAY3") {
+      throw new Error("3日目以外の招待券です");
+    }
+    inviteSlotCode = "D3_DAY3";
+    if (select) select.value = "D3_DAY3";
+    inviteItems.push({ ticketId, data });
     renderInviteUI();
-    setBanner("ok", "3日目招待券を読み込みました");
+    setBanner("ok", `3日目招待券を${inviteItems.length}枚目追加しました`);
     return;
   }
 
   if (inviteItems.some((x) => x.data.slotCode === "D3_DAY3")) {
-    throw new Error("3日目と他日は混ぜられません");
+    throw new Error("3日目と1・2日目は混ぜられません");
   }
   if (inviteItems.length >= 4) {
-    throw new Error("最大4人までです");
+    throw new Error("1・2日目は最大4人までです");
   }
-  if (inviteItems.length > 0 && inviteItems[0].data.slotCode !== data.slotCode) {
-    throw new Error("同じ枠の招待券を読み込んでください");
+  if (data.slotCode && data.slotCode !== selectedMode) {
+    throw new Error(`選択中の枠（${formatSlotLabel(selectedMode)}）と一致しません`);
   }
 
+  inviteSlotCode = selectedMode;
   inviteItems.push({ ticketId, data });
   renderInviteUI();
-  setBanner("ok", `${inviteItems.length}人目を追加しました`);
+  setBanner("ok", `${formatSlotLabel(selectedMode)} に${inviteItems.length}人目を追加しました`);
 }
 
 async function commitInvite() {
@@ -1446,39 +1557,39 @@ async function commitInvite() {
     throw new Error("招待券がありません");
   }
   const items = [...inviteItems];
-  const isDay3 = items[0].data.slotCode === "D3_DAY3";
+  const select = document.getElementById("invite-slot-select");
+  const targetSlotCode = inviteSlotCode || (select ? select.value : "D3_DAY3");
+  const isDay3 = targetSlotCode === "D3_DAY3";
   const stamp = formatCompactTimestamp();
 
   await runTransaction(db, async (tx) => {
-    if (isDay3) {
-      const tRef = doc(db, "tickets", items[0].ticketId);
+    const ticketEntries = [];
+    for (const it of items) {
+      const tRef = doc(db, "tickets", it.ticketId);
       const tSnap = await tx.get(tRef);
       if (!tSnap.exists() || tSnap.data().status !== "invalid") {
         throw new Error("招待券の状態が不正です");
       }
-      const tData = tSnap.data();
-      tx.update(tRef, {
-        status: "active",
-        history: appendHistoryEntry(tData.history, "active", stamp),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const ticketEntries = [];
-      for (const it of items) {
-        const tRef = doc(db, "tickets", it.ticketId);
-        const tSnap = await tx.get(tRef);
-        if (!tSnap.exists() || tSnap.data().status !== "invalid") {
-          throw new Error("招待券の状態が不正です");
-        }
-        ticketEntries.push({ tRef, tData: tSnap.data() });
-      }
+      ticketEntries.push({ tRef, tData: tSnap.data() });
+    }
 
-      const slotCode = items[0].data.slotCode;
+    if (isDay3) {
+      for (const { tRef, tData } of ticketEntries) {
+        tx.update(tRef, {
+          status: "active",
+          slotCode: "D3_DAY3",
+          slotLabel: "3日目",
+          groupDocId: null,
+          history: appendHistoryEntry(tData.history, "active", stamp),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else {
       const gRef = doc(collection(db, "groups"));
       tx.set(gRef, {
         ticketIds: items.map((x) => x.ticketId),
-        slotCode,
-        slotLabel: formatSlotLabel(slotCode, items[0].data.slotLabel),
+        slotCode: targetSlotCode,
+        slotLabel: formatSlotLabel(targetSlotCode, items[0].data.slotLabel),
         peopleCount: items.length,
         ticketType: "invitation",
         createdAt: serverTimestamp(),
@@ -1486,6 +1597,8 @@ async function commitInvite() {
       for (const { tRef, tData } of ticketEntries) {
         tx.update(tRef, {
           status: "active",
+          slotCode: targetSlotCode,
+          slotLabel: formatSlotLabel(targetSlotCode, items[0].data.slotLabel),
           groupDocId: gRef.id,
           history: appendHistoryEntry(tData.history, "active", stamp),
           updatedAt: serverTimestamp(),
@@ -1496,10 +1609,22 @@ async function commitInvite() {
 
   inviteItems = [];
   renderInviteUI();
-  setBanner("ok", "招待券を登録しました");
+  setBanner(
+    "ok",
+    isDay3
+      ? `3日目招待券を${items.length}枚登録しました`
+      : `${formatSlotLabel(targetSlotCode)} で招待券を${items.length}人登録しました`
+  );
 }
 
 // イベント
+document.getElementById("btn-reload-page").addEventListener("click", async () => {
+  saveSessionState();
+  cameraWanted = false;
+  await stopHtml5Qr();
+  window.location.reload();
+});
+
 document.getElementById("btn-back-role").addEventListener("click", showRoleMenu);
 
 document.getElementById("btn-admin-unlock").addEventListener("click", unlockAdmin);
@@ -1539,6 +1664,18 @@ bindSlideConfirm("admin-slide-track", "admin-slide-thumb", "admin-slide-label", 
 
 bindSlideConfirm("invite-slide-track", "invite-slide-thumb", "invite-slide-label", async () => {
   await commitInvite();
+});
+
+document.getElementById("invite-slot-select").addEventListener("change", (e) => {
+  inviteSlotCode = e.target.value;
+  inviteItems = [];
+  renderInviteUI();
+});
+
+document.getElementById("btn-clear-invite").addEventListener("click", () => {
+  inviteItems = [];
+  renderInviteUI();
+  setBanner("idle", "通知なし");
 });
 
 document.getElementById("btn-revert-single").addEventListener("click", () => {
@@ -1609,3 +1746,5 @@ document.getElementById("btn-refresh-stats").addEventListener("click", () => {
   startStatsSlotListener();
   setBanner("ok", "集計を更新しました");
 });
+
+restoreSessionState();

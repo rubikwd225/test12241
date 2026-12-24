@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Ticket</title>
+  <title>チケット管理</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -11,9 +11,12 @@
     <header class="header">
       <div class="brand">
         <span class="brand-dot"></span>
-        <h1>校内企画管理</h1>
+        <h1>チケット管理</h1>
       </div>
-      <button id="btn-back-role" class="btn-ghost hidden" type="button">戻る</button>
+      <div class="row-gap">
+        <button id="btn-reload-page" class="btn-ghost" type="button">更新</button>
+        <button id="btn-back-role" class="btn-ghost hidden" type="button">戻る</button>
+      </div>
     </header>
 
     <div id="banner" class="banner idle">通知なし</div>
@@ -160,7 +163,13 @@
       </div>
 
       <div id="admin-qr-invite" class="hidden">
+        <div class="invite-toolbar mt-sm">
+          <span class="invite-lbl">対象</span>
+          <select id="invite-slot-select" class="invite-select" aria-label="招待券の対象枠"></select>
+          <button id="btn-clear-invite" class="btn-ghost btn-sm" type="button">クリア</button>
+        </div>
         <div id="admin-invite-info" class="detail-box">招待券QRを読み込んでください</div>
+        <ul id="admin-invite-list" class="plain-list"></ul>
         <div class="slide-wrap mt">
           <div id="invite-slide-track" class="slide-track slide-track-entry">
             <span id="invite-slide-label" class="slide-label">スライドして招待券確定</span>

@@ -118,13 +118,6 @@ h1 {
   font-weight: 800;
 }
 
-.role-desc {
-  display: block;
-  font-size: 0.9rem;
-  color: var(--muted);
-  margin-top: 4px;
-}
-
 .section {
   padding: 6px 0 12px;
 }
@@ -263,6 +256,41 @@ button:active {
   font-size: 0.92rem;
   text-align: center;
   flex-shrink: 0;
+}
+
+.invite-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.invite-lbl {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--muted);
+  padding-left: 6px;
+  white-space: nowrap;
+}
+
+.invite-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: #0b0f17;
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.invite-select:focus {
+  outline: none;
+  border-color: var(--accent);
 }
 
 .qr-reader {
