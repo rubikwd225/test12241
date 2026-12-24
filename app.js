@@ -91,6 +91,61 @@ function playScanSound() {
   } catch (_) {}
 }
 
+function lockViewportZoom() {
+  try {
+    document.addEventListener(
+      "gesturestart",
+      (e) => {
+        e.preventDefault();
+      },
+      { passive: false }
+    );
+    document.addEventListener(
+      "gesturechange",
+      (e) => {
+        e.preventDefault();
+      },
+      { passive: false }
+    );
+    document.addEventListener(
+      "gestureend",
+      (e) => {
+        e.preventDefault();
+      },
+      { passive: false }
+    );
+
+    let lastTouchEnd = 0;
+    document.addEventListener(
+      "touchend",
+      (e) => {
+        const now = Date.now();
+        if (now - lastTouchEnd <= 300) {
+          e.preventDefault();
+        }
+        lastTouchEnd = now;
+      },
+      { passive: false }
+    );
+
+    document.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.ctrlKey) {
+          e.preventDefault();
+        }
+      },
+      { passive: false }
+    );
+
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && ["+", "-", "=", "0"].includes(e.key)) {
+        e.preventDefault();
+      }
+    });
+  } catch (_) {}
+}
+
 function saveSessionState() {
   try {
     if (currentRole) {
@@ -1165,13 +1220,6 @@ async function revertTicketToInvalid() {
   const groupId = data.groupDocId || null;
   const doWholeGroup = revertScope === "group" && Boolean(groupId);
 
-  const confirmMsg = doWholeGroup
-    ? "グループ全員を受付前に戻し、履歴と枠数を削除・減算します。よろしいですか？"
-    : "このチケットを受付前に戻し、履歴を削除します。よろしいですか？";
-  if (!window.confirm(confirmMsg)) {
-    return;
-  }
-
   await runTransaction(db, async (tx) => {
     if (doWholeGroup) {
       const gRef = doc(db, "groups", groupId);
@@ -1747,4 +1795,5 @@ document.getElementById("btn-refresh-stats").addEventListener("click", () => {
   setBanner("ok", "集計を更新しました");
 });
 
+lockViewportZoom();
 restoreSessionState();
