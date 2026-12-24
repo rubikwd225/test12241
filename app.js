@@ -47,7 +47,6 @@ let receptionSlotCode = null;
 
 let scannedEntryTickets = [];
 let currentGroupDoc = null;
-let lostTicketIds = new Set();
 
 // 管理者「管理」状態
 let inspectedTicket = null;
@@ -540,6 +539,14 @@ async function stopHtml5Qr() {
   cameraRunning = false;
 }
 
+function shouldShowAdminManageCamera() {
+  if (!inspectedTicket) return true;
+  if (adminManageMode === "merge" && !mergeTargetGroup) {
+    return true;
+  }
+  return false;
+}
+
 function updateScannerAndBottomPanels() {
   const sec = document.getElementById("scanner-section");
   const adminQrPanel = document.getElementById("admin-qr-panel");
@@ -552,7 +559,9 @@ function updateScannerAndBottomPanels() {
     currentRole === "reception" ||
     currentRole === "entry" ||
     currentRole === "reentry" ||
-    (isAdminActive && (currentAdminTab === "manage" || currentAdminTab === "invite"));
+    (isAdminActive &&
+      ((currentAdminTab === "manage" && shouldShowAdminManageCamera()) ||
+        currentAdminTab === "invite"));
 
   cameraWanted = needCam;
 
@@ -594,7 +603,6 @@ function resetWorkState() {
   receptionSlotCode = null;
   scannedEntryTickets = [];
   currentGroupDoc = null;
-  lostTicketIds = new Set();
   inviteItems = [];
   renderWorkPanel();
   renderInviteUI();
@@ -708,6 +716,7 @@ function resetAdminManageState() {
   renderTicketDetailList("", null);
   document.getElementById("admin-history-list").innerHTML = "";
   syncAdminManageView();
+  updateScannerAndBottomPanels();
 }
 
 function syncAdminLockView() {
@@ -825,11 +834,42 @@ function switchAdminTab(tab) {
   updateScannerAndBottomPanels();
 }
 
+function getMissingGroupMemberIds() {
+  if (!currentGroupDoc) return [];
+  const memberIds = Array.isArray(currentGroupDoc.ticketIds) ? currentGroupDoc.ticketIds : [];
+  const scannedSet = new Set(scannedEntryTickets.map((x) => x.ticketId));
+  return memberIds.filter((id) => !scannedSet.has(id));
+}
+
 function renderLostPanel() {
   const lostPanel = document.getElementById("lost-panel");
   const checksEl = document.getElementById("lost-member-checks");
-  if (checksEl) checksEl.innerHTML = "";
-  if (lostPanel) lostPanel.classList.add("hidden");
+  if (!lostPanel) return;
+
+  if (checksEl) {
+    checksEl.innerHTML = "";
+    checksEl.classList.add("hidden");
+  }
+  const titleEl = lostPanel.querySelector(".lost-title");
+  if (titleEl) {
+    titleEl.classList.add("hidden");
+  }
+
+  if (!currentGroupDoc || !["entry", "reentry"].includes(currentRole)) {
+    lostPanel.classList.add("hidden");
+    return;
+  }
+
+  const memberIds = Array.isArray(currentGroupDoc.ticketIds) ? currentGroupDoc.ticketIds : [];
+  const missingIds = getMissingGroupMemberIds();
+  const needed = Number(currentGroupDoc.peopleCount || memberIds.length || 1);
+  const notAllScanned = scannedEntryTickets.length < needed || missingIds.length > 0;
+
+  if (notAllScanned && scannedEntryTickets.length > 0) {
+    lostPanel.classList.remove("hidden");
+  } else {
+    lostPanel.classList.add("hidden");
+  }
 }
 
 function renderWorkPanel() {
@@ -850,14 +890,14 @@ function renderWorkPanel() {
     });
     renderLostPanel();
   } else if (currentRole === "entry") {
-    const needed = currentGroupDoc?.peopleCount || 1;
+    const needed = Number(currentGroupDoc?.peopleCount || 0);
     titleEl.textContent = "入場確定";
-    const slotText = currentGroupDoc
-      ? formatSlotLabel(currentGroupDoc.slotCode, currentGroupDoc.slotLabel)
-      : "";
-    metaEl.textContent = currentGroupDoc
-      ? `枠: ${slotText} / ${scannedEntryTickets.length} / ${needed}人`
-      : `${scannedEntryTickets.length}枚`;
+    if (currentGroupDoc) {
+      const slotText = formatSlotLabel(currentGroupDoc.slotCode, currentGroupDoc.slotLabel);
+      metaEl.textContent = `${slotText} ${needed}人`;
+    } else {
+      metaEl.textContent = `${scannedEntryTickets.length}枚`;
+    }
     scannedEntryTickets.forEach((t) => {
       const li = document.createElement("li");
       li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${formatStatusJp(t.data.status)}]`;
@@ -865,11 +905,14 @@ function renderWorkPanel() {
     });
     renderLostPanel();
   } else if (currentRole === "reentry") {
-    const needed = currentGroupDoc?.peopleCount || 1;
+    const needed = Number(currentGroupDoc?.peopleCount || 0);
     titleEl.textContent = "再入場許可";
-    metaEl.textContent = currentGroupDoc
-      ? `グループ / ${scannedEntryTickets.length} / ${needed}人`
-      : `${scannedEntryTickets.length}枚`;
+    if (currentGroupDoc) {
+      const slotText = formatSlotLabel(currentGroupDoc.slotCode, currentGroupDoc.slotLabel);
+      metaEl.textContent = `${slotText} ${needed}人`;
+    } else {
+      metaEl.textContent = `${scannedEntryTickets.length}枚`;
+    }
     scannedEntryTickets.forEach((t) => {
       const li = document.createElement("li");
       li.textContent = `${t.data.ticketNo || t.ticketId.slice(0, 4)} [${formatStatusJp(t.data.status)}]`;
@@ -1076,6 +1119,7 @@ async function commitEntry({ forceLost = false } = {}) {
     throw new Error("入場対象のチケットがありません。");
   }
   const stamp = formatCompactTimestamp();
+  const missingSet = new Set(getMissingGroupMemberIds());
 
   await runTransaction(db, async (tx) => {
     if (currentGroupDoc) {
@@ -1106,7 +1150,7 @@ async function commitEntry({ forceLost = false } = {}) {
           history: appendHistoryEntry(mData.history, nextStatus, stamp),
           updatedAt: serverTimestamp(),
         };
-        if (forceLost && lostTicketIds.has(mRef.id)) {
+        if (forceLost && (missingSet.has(mRef.id) || missingSet.size === 0)) {
           updateFields.lostFlag = true;
         }
         tx.update(mRef, updateFields);
@@ -1164,6 +1208,7 @@ async function commitReentry({ forceLost = false } = {}) {
     throw new Error("再入場対象のチケットがありません。");
   }
   const stamp = formatCompactTimestamp();
+  const missingSet = new Set(getMissingGroupMemberIds());
 
   await runTransaction(db, async (tx) => {
     if (currentGroupDoc) {
@@ -1193,7 +1238,7 @@ async function commitReentry({ forceLost = false } = {}) {
           history: appendHistoryEntry(mData.history, "re_entry_allowed", stamp),
           updatedAt: serverTimestamp(),
         };
-        if (forceLost && lostTicketIds.has(mRef.id)) {
+        if (forceLost && (missingSet.has(mRef.id) || missingSet.size === 0)) {
           updateFields.lostFlag = true;
         }
         tx.update(mRef, updateFields);
@@ -1254,6 +1299,7 @@ async function onAdminManageScan(ticketId, data) {
 
         mergeTargetGroup = { id: gSnap.id, ...gData };
         syncAdminManageView();
+        updateScannerAndBottomPanels();
         setBanner("ok", "組込先グループを選択しました");
         return;
       }
@@ -1279,6 +1325,7 @@ async function onAdminManageScan(ticketId, data) {
   renderTicketDetailList(ticketId, data);
   renderHistoryList(data.history || "");
   syncAdminManageView();
+  updateScannerAndBottomPanels();
   setBanner(
     "ok",
     adminManageMode === "merge"
@@ -1593,6 +1640,75 @@ function startStatsSlotListener() {
 }
 
 // 管理者 - 招待券
+function removeTargetWrapperBox(selectEl) {
+  if (!selectEl) return;
+  selectEl.classList.remove("invite-select");
+  selectEl.classList.add("invite-select");
+
+  const toolbar = selectEl.closest(".invite-toolbar");
+  if (toolbar) {
+    toolbar.replaceWith(selectEl);
+  }
+
+  const host = selectEl.closest("table, tr, td, th, fieldset");
+  if (host && /対象/.test(host.textContent || "")) {
+    if (host.tagName === "TABLE") {
+      host.replaceWith(selectEl);
+      return;
+    }
+    if (host.tagName === "TD" || host.tagName === "TH") {
+      const table = host.closest("table");
+      if (table) {
+        table.replaceWith(selectEl);
+      } else {
+        host.replaceWith(selectEl);
+      }
+      return;
+    }
+  }
+
+  let prev = selectEl.previousElementSibling;
+  while (prev) {
+    const before = prev.previousElementSibling;
+    if (/対象/.test(prev.textContent || "")) {
+      prev.remove();
+    }
+    prev = before;
+  }
+}
+
+function layoutInviteControls() {
+  const select = document.getElementById("invite-slot-select");
+  const infoEl = document.getElementById("admin-invite-info");
+  const listEl = document.getElementById("admin-invite-list");
+  const clearBtn = document.getElementById("btn-clear-invite");
+
+  if (select) {
+    removeTargetWrapperBox(select);
+  }
+
+  if (infoEl) {
+    infoEl.classList.add("invite-status-text");
+  }
+
+  let topRow = document.getElementById("admin-invite-top-row");
+  if (!topRow && clearBtn) {
+    topRow = document.createElement("div");
+    topRow.id = "admin-invite-top-row";
+    topRow.className = "invite-top-row";
+  }
+
+  if (clearBtn && topRow && infoEl && infoEl.parentElement) {
+    if (clearBtn.parentElement !== topRow) {
+      topRow.appendChild(clearBtn);
+    }
+    infoEl.parentElement.insertBefore(topRow, infoEl);
+    if (listEl && listEl.parentElement === infoEl.parentElement) {
+      infoEl.insertAdjacentElement("afterend", listEl);
+    }
+  }
+}
+
 function populateInviteSlotSelect() {
   const select = document.getElementById("invite-slot-select");
   if (!select) return;
@@ -1612,6 +1728,7 @@ function populateInviteSlotSelect() {
     inviteSlotCode = "D3_DAY3";
   }
   select.value = inviteSlotCode;
+  layoutInviteControls();
 }
 
 function renderInviteUI() {
@@ -1622,6 +1739,7 @@ function renderInviteUI() {
 
   if (inviteItems.length === 0) {
     el.textContent = "招待券QRを読み込んでください";
+    layoutInviteControls();
     return;
   }
 
@@ -1641,6 +1759,7 @@ function renderInviteUI() {
       listEl.appendChild(li);
     });
   }
+  layoutInviteControls();
 }
 
 async function onAdminInviteScan(ticketId, data) {
@@ -1886,5 +2005,6 @@ document.getElementById("btn-refresh-stats").addEventListener("click", () => {
   setBanner("ok", "集計を更新しました");
 });
 
+layoutInviteControls();
 lockViewportZoom();
 restoreSessionState();

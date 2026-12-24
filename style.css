@@ -265,31 +265,12 @@ button:active {
   flex-shrink: 0;
 }
 
-.invite-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.invite-lbl {
-  font-size: 0.85rem;
-  font-weight: 700;
-  color: var(--muted);
-  padding-left: 6px;
-  white-space: nowrap;
-}
-
 .invite-select {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  background: #0b0f17;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
   color: var(--text);
   font-size: 16px;
   font-weight: 700;
@@ -298,6 +279,20 @@ button:active {
 .invite-select:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.invite-top-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.invite-status-text {
+  margin-top: 6px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: #e2e8f0;
 }
 
 .qr-reader {
@@ -325,6 +320,25 @@ button:active {
   padding: 10px 4px;
   border-bottom: 1px solid var(--line);
   font-size: 0.92rem;
+  color: #e2e8f0;
+}
+
+.detail-bullet-list,
+.detail-box .detail-bullet-list {
+  list-style-type: disc !important;
+  list-style-position: outside !important;
+  padding-left: 1.4em !important;
+  margin: 4px 0 !important;
+}
+
+.detail-bullet-list li,
+.detail-box .detail-bullet-list li {
+  display: list-item !important;
+  list-style-type: disc !important;
+  padding: 4px 2px;
+  border-bottom: none;
+  font-size: 0.95rem;
+  line-height: 1.6;
   color: #e2e8f0;
 }
 
@@ -401,17 +415,16 @@ button:active {
 }
 
 .lost-panel {
-  background: var(--surface);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  border-radius: 12px;
-  padding: 12px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
 }
 
-.lost-title {
-  font-weight: 800;
-  font-size: 0.92rem;
-  color: #fbbf24;
-  margin-bottom: 8px;
+.lost-title,
+.lost-checks,
+.lost-check-row {
+  display: none;
 }
 
 .revert-scope-box {
@@ -426,19 +439,6 @@ button:active {
   font-size: 0.92rem;
   color: var(--accent);
   margin-bottom: 8px;
-}
-
-.lost-checks {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 0.9rem;
-}
-
-.lost-check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 .slide-wrap {
