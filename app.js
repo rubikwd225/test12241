@@ -177,14 +177,27 @@ function lockViewportZoom() {
 
 function saveSessionState() {
   try {
-    if (currentRole) {
-      sessionStorage.setItem(STORAGE_KEYS.role, currentRole);
+    const safeRole =
+      currentRole && ["reception", "entry", "reentry", "admin"].includes(currentRole)
+        ? currentRole
+        : "";
+    const safeTab = ["manage", "slots", "stats", "invite"].includes(currentAdminTab)
+      ? currentAdminTab
+      : "manage";
+    const safeUnlocked = adminUnlocked ? "1" : "0";
+
+    if (safeRole) {
+      sessionStorage.setItem(STORAGE_KEYS.role, safeRole);
     } else {
       sessionStorage.removeItem(STORAGE_KEYS.role);
     }
-    sessionStorage.setItem(STORAGE_KEYS.adminTab, currentAdminTab);
-    sessionStorage.setItem(STORAGE_KEYS.adminUnlocked, adminUnlocked ? "1" : "0");
-  } catch (_) {}
+    sessionStorage.setItem(STORAGE_KEYS.adminTab, safeTab);
+    sessionStorage.setItem(STORAGE_KEYS.adminUnlocked, safeUnlocked);
+  } catch (_) {
+    try {
+      sessionStorage.clear();
+    } catch (__) {}
+  }
 }
 
 function restoreSessionState() {
@@ -426,12 +439,88 @@ function setBanner(type = "idle", text = "通知なし") {
   const el = document.getElementById("banner");
   el.className = `banner ${type}`;
   el.textContent = text;
-  if (bannerTimer) clearTimeout(bannerTimer);
+  if (bannerTimer) {
+    clearTimeout(bannerTimer);
+    bannerTimer = null;
+  }
   if (type !== "idle") {
     bannerTimer = setTimeout(() => {
       el.className = "banner idle";
       el.textContent = "通知なし";
+      bannerTimer = null;
     }, BANNER_MS);
+  }
+}
+
+function releaseWorkMemory() {
+  receptionItems.length = 0;
+  receptionSlotCode = null;
+
+  scannedEntryTickets.length = 0;
+  currentGroupDoc = null;
+
+  inviteItems.length = 0;
+  inviteSlotCode = null;
+
+  lastScanId = "";
+  lastScanAt = 0;
+  scanBusy = false;
+
+  renderWorkPanel();
+  renderInviteUI();
+}
+
+function releaseAdminManageMemory() {
+  inspectedTicket = null;
+  adminManageMode = null;
+  revertScope = "single";
+  mergeTargetGroup = null;
+
+  const detailEl = document.getElementById("admin-ticket-detail");
+  const historyEl = document.getElementById("admin-history-list");
+  if (detailEl) detailEl.innerHTML = "";
+  if (historyEl) historyEl.innerHTML = "";
+
+  syncAdminManageView();
+}
+
+function releaseSubscriptions() {
+  if (typeof unsubSlotsStats === "function") {
+    try {
+      unsubSlotsStats();
+    } catch (_) {}
+  }
+  unsubSlotsStats = null;
+
+  if (typeof unsubSlotsControl === "function") {
+    try {
+      unsubSlotsControl();
+    } catch (_) {}
+  }
+  unsubSlotsControl = null;
+
+  const slotListEl = document.getElementById("admin-slot-list");
+  if (slotListEl) slotListEl.innerHTML = "";
+}
+
+async function releaseScannerMemory() {
+  cameraWanted = false;
+  if (html5QrCode) {
+    try {
+      if (cameraRunning) {
+        await html5QrCode.stop();
+      }
+    } catch (_) {}
+    try {
+      await html5QrCode.clear();
+    } catch (_) {}
+    html5QrCode = null;
+  }
+  cameraRunning = false;
+
+  const readerEl = document.getElementById("qr-reader");
+  if (readerEl) {
+    readerEl.innerHTML = "";
   }
 }
 
@@ -454,24 +543,29 @@ function bindSlideConfirm(trackId, thumbId, labelId, onComplete) {
   thumb.addEventListener("pointerdown", (e) => {
     dragging = true;
     startX = e.clientX;
-    thumb.setPointerCapture(e.pointerId);
+    try {
+      thumb.setPointerCapture(e.pointerId);
+    } catch (_) {}
   });
 
   thumb.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const max = maxOffset();
+    if (max <= 0) return;
     const dx = Math.max(0, Math.min(max, e.clientX - startX));
     thumb.style.transform = `translateX(${dx}px)`;
-    label.style.opacity = String(Math.max(0.15, 1 - dx / (max || 1)));
+    label.style.opacity = String(Math.max(0.15, 1 - dx / max));
   });
 
-  thumb.addEventListener("pointerup", async (e) => {
+  const finishDrag = async (e) => {
     if (!dragging) return;
     dragging = false;
-    thumb.releasePointerCapture(e.pointerId);
+    try {
+      thumb.releasePointerCapture(e.pointerId);
+    } catch (_) {}
     const max = maxOffset();
-    const dx = Math.max(0, Math.min(max, e.clientX - startX));
-    if (max > 0 && dx >= max * 0.92) {
+    const dx = Math.max(0, Math.min(max, (e.clientX ?? startX) - startX));
+    if (max > 0 && dx >= max * 0.88) {
       thumb.style.transform = `translateX(${max}px)`;
       try {
         await onComplete();
@@ -484,7 +578,10 @@ function bindSlideConfirm(trackId, thumbId, labelId, onComplete) {
     } else {
       resetThumb();
     }
-  });
+  };
+
+  thumb.addEventListener("pointerup", finishDrag);
+  thumb.addEventListener("pointercancel", resetThumb);
 }
 
 async function ensureHtml5Qr() {
@@ -570,7 +667,7 @@ function updateScannerAndBottomPanels() {
     ensureHtml5Qr();
   } else {
     sec.classList.add("hidden");
-    stopHtml5Qr();
+    releaseScannerMemory();
   }
 
   if (isAdminActive && (currentAdminTab === "manage" || currentAdminTab === "invite")) {
@@ -588,24 +685,11 @@ function updateScannerAndBottomPanels() {
 }
 
 function stopAllListeners() {
-  if (unsubSlotsStats) {
-    unsubSlotsStats();
-    unsubSlotsStats = null;
-  }
-  if (unsubSlotsControl) {
-    unsubSlotsControl();
-    unsubSlotsControl = null;
-  }
+  releaseSubscriptions();
 }
 
 function resetWorkState() {
-  receptionItems = [];
-  receptionSlotCode = null;
-  scannedEntryTickets = [];
-  currentGroupDoc = null;
-  inviteItems = [];
-  renderWorkPanel();
-  renderInviteUI();
+  releaseWorkMemory();
 }
 
 function renderHistoryList(historyStr) {
@@ -685,7 +769,8 @@ function syncAdminManageView() {
       mergeInfo.textContent = `組込先グループ: ${mergeTargetGroup.id}（現在${mergeTargetGroup.peopleCount}人 / ${slotText}）`;
       slideLabel.textContent = "スライドしてグループ組込";
     } else {
-      mergeInfo.textContent = "組み込みモード：3人以下かつ受付済みのグループQRをスキャンしてください（3日目招待券は不可）";
+      mergeInfo.textContent =
+        "組み込みモード：3人以下かつ受付済みのグループQRをスキャンしてください（3日目招待券は不可）";
       slideLabel.textContent = "対象グループ読込後にスライド";
     }
   } else if (adminManageMode === "revert") {
@@ -709,13 +794,8 @@ function syncAdminManageView() {
 }
 
 function resetAdminManageState() {
-  inspectedTicket = null;
-  adminManageMode = null;
-  revertScope = "single";
-  mergeTargetGroup = null;
+  releaseAdminManageMemory();
   renderTicketDetailList("", null);
-  document.getElementById("admin-history-list").innerHTML = "";
-  syncAdminManageView();
   updateScannerAndBottomPanels();
 }
 
@@ -759,12 +839,11 @@ function unlockAdmin() {
 
 async function showRoleMenu() {
   currentRole = null;
-  cameraWanted = false;
   saveSessionState();
-  await stopHtml5Qr();
+  await releaseScannerMemory();
   stopAllListeners();
-  resetWorkState();
-  resetAdminManageState();
+  releaseWorkMemory();
+  releaseAdminManageMemory();
 
   document.getElementById("btn-back-role").classList.add("hidden");
   document.getElementById("scanner-section").classList.add("hidden");
@@ -778,8 +857,8 @@ function selectRole(role) {
   unlockAudio();
   currentRole = role;
   stopAllListeners();
-  resetWorkState();
-  resetAdminManageState();
+  releaseWorkMemory();
+  releaseAdminManageMemory();
   saveSessionState();
 
   document.getElementById("view-role").classList.remove("active");
@@ -804,14 +883,10 @@ function switchAdminTab(tab) {
   if (!adminUnlocked) return;
   currentAdminTab = tab;
   saveSessionState();
-  if (unsubSlotsStats) {
-    unsubSlotsStats();
-    unsubSlotsStats = null;
-  }
-  if (unsubSlotsControl) {
-    unsubSlotsControl();
-    unsubSlotsControl = null;
-  }
+  releaseSubscriptions();
+  releaseWorkMemory();
+  releaseAdminManageMemory();
+  renderTicketDetailList("", null);
 
   document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.adminTab === tab);
@@ -1082,8 +1157,9 @@ async function commitReception() {
     });
   });
 
+  itemsCopy.length = 0;
   playConfirmSound();
-  resetWorkState();
+  releaseWorkMemory();
   setBanner("ok", `受付完了（${addCount}人）`);
 }
 
@@ -1130,7 +1206,9 @@ async function commitEntry({ forceLost = false } = {}) {
       const needed = Number(gData.peopleCount || 1);
 
       if (!forceLost && scannedEntryTickets.length < needed) {
-        throw new Error(`グループの人数（${needed}人）が揃っていません（現在${scannedEntryTickets.length}人）。`);
+        throw new Error(
+          `グループの人数（${needed}人）が揃っていません（現在${scannedEntryTickets.length}人）。`
+        );
       }
 
       const memberIds = gData.ticketIds || scannedEntryTickets.map((x) => x.ticketId);
@@ -1173,8 +1251,9 @@ async function commitEntry({ forceLost = false } = {}) {
     }
   });
 
+  missingSet.clear();
   playConfirmSound();
-  resetWorkState();
+  releaseWorkMemory();
   setBanner("ok", forceLost ? "紛失対応で入場完了" : "入場完了");
 }
 
@@ -1257,8 +1336,9 @@ async function commitReentry({ forceLost = false } = {}) {
     }
   });
 
+  missingSet.clear();
   playConfirmSound();
-  resetWorkState();
+  releaseWorkMemory();
   setBanner("ok", forceLost ? "紛失対応で再入場許可" : "再入場を許可しました");
 }
 
@@ -1328,6 +1408,7 @@ async function onAdminManageScan(ticketId, data) {
     }
   }
 
+  releaseAdminManageMemory();
   inspectedTicket = { ticketId, data };
   mergeTargetGroup = null;
   revertScope = "single";
@@ -1536,13 +1617,16 @@ async function mergeIntoSelectedGroup() {
 
 // 管理者 - 枠制御（グループ数上限 groupCap・↓↑対応）
 function startSlotControlListener() {
-  if (unsubSlotsControl) unsubSlotsControl();
+  releaseSubscriptions();
   unsubSlotsControl = onSnapshot(collection(db, "timeSlots"), (snap) => {
     const map = {};
     snap.forEach((d) => {
       map[d.id] = d.data();
     });
     renderSlotControlList(map);
+    Object.keys(map).forEach((k) => {
+      delete map[k];
+    });
   });
 }
 
@@ -1620,7 +1704,7 @@ async function setSlotForceEnded(code, forceEnded) {
 
 // 管理者 - 集計（入場した人数とグループ数・招待券含む・3日目招待券は除外）
 function startStatsSlotListener() {
-  if (unsubSlotsStats) unsubSlotsStats();
+  releaseSubscriptions();
   unsubSlotsStats = onSnapshot(collection(db, "tickets"), (snap) => {
     let enteredPeople = 0;
     const enteredGroupKeys = new Set();
@@ -1648,6 +1732,7 @@ function startStatsSlotListener() {
 
     document.getElementById("stat-used").textContent = String(enteredPeople);
     document.getElementById("stat-groups").textContent = String(enteredGroupKeys.size);
+    enteredGroupKeys.clear();
   });
 }
 
@@ -1748,6 +1833,8 @@ function renderInviteUI() {
   const listEl = document.getElementById("admin-invite-list");
   const select = document.getElementById("invite-slot-select");
   if (listEl) listEl.innerHTML = "";
+
+  if (!el) return;
 
   if (inviteItems.length === 0) {
     el.textContent = "招待券QRを読み込んでください";
@@ -1875,9 +1962,9 @@ async function commitInvite() {
     }
   });
 
+  items.length = 0;
   playConfirmSound();
-  inviteItems = [];
-  renderInviteUI();
+  releaseWorkMemory();
   setBanner(
     "ok",
     isDay3
@@ -1889,8 +1976,10 @@ async function commitInvite() {
 // イベント
 document.getElementById("btn-reload-page").addEventListener("click", async () => {
   saveSessionState();
-  cameraWanted = false;
-  await stopHtml5Qr();
+  stopAllListeners();
+  releaseWorkMemory();
+  releaseAdminManageMemory();
+  await releaseScannerMemory();
   window.location.reload();
 });
 
@@ -1908,7 +1997,7 @@ document.querySelectorAll(".role-btn").forEach((btn) => {
 });
 
 document.getElementById("btn-clear-work").addEventListener("click", () => {
-  resetWorkState();
+  releaseWorkMemory();
   setBanner("idle", "通知なし");
 });
 
@@ -1936,14 +2025,13 @@ bindSlideConfirm("invite-slide-track", "invite-slide-thumb", "invite-slide-label
 });
 
 document.getElementById("invite-slot-select").addEventListener("change", (e) => {
+  releaseWorkMemory();
   inviteSlotCode = e.target.value;
-  inviteItems = [];
   renderInviteUI();
 });
 
 document.getElementById("btn-clear-invite").addEventListener("click", () => {
-  inviteItems = [];
-  renderInviteUI();
+  releaseWorkMemory();
   setBanner("idle", "通知なし");
 });
 
