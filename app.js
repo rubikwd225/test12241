@@ -685,7 +685,7 @@ function syncAdminManageView() {
       mergeInfo.textContent = `組込先グループ: ${mergeTargetGroup.id}（現在${mergeTargetGroup.peopleCount}人 / ${slotText}）`;
       slideLabel.textContent = "スライドしてグループ組込";
     } else {
-      mergeInfo.textContent = "組み込みモード：3人以下かつ受付済みのグループQRをスキャンしてください";
+      mergeInfo.textContent = "組み込みモード：3人以下かつ受付済みのグループQRをスキャンしてください（3日目招待券は不可）";
       slideLabel.textContent = "対象グループ読込後にスライド";
     }
   } else if (adminManageMode === "revert") {
@@ -1262,10 +1262,35 @@ async function commitReentry({ forceLost = false } = {}) {
   setBanner("ok", forceLost ? "紛失対応で再入場許可" : "再入場を許可しました");
 }
 
+function validateMergeTargetGroup(gData, srcTicketData) {
+  const dstSlot = gData.slotCode || "";
+  if (dstSlot === "D3_DAY3" || gData.ticketType === "invitation_day3") {
+    throw new Error("3日目の招待券はグループを作らないため、組み込み先に指定できません。");
+  }
+
+  const isInviteGroup = gData.ticketType === "invitation";
+  if (isInviteGroup && srcTicketData.ticketType !== "invitation") {
+    throw new Error("1・2日目の招待券グループに組み込めるのは招待券のみです。");
+  }
+
+  const cnt = Number(gData.peopleCount || 0);
+  if (cnt < 1 || cnt > 3) {
+    throw new Error("3人以下のグループにのみ組み込めます。");
+  }
+
+  const srcSlot = srcTicketData.slotCode || "";
+  if (!isInviteGroup && srcSlot && dstSlot && srcSlot !== dstSlot) {
+    throw new Error(
+      `時間枠が一致しません（対象チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）。`
+    );
+  }
+}
+
 // ④ 管理者 - 管理
 async function onAdminManageScan(ticketId, data) {
   if (inspectedTicket && adminManageMode === "merge") {
-    const baseSlot = inspectedTicket.data.slotCode || "";
+    const srcData = inspectedTicket.data;
+    const baseSlot = srcData.slotCode || "";
     const scannedSlot = data.slotCode || "";
 
     if (data.groupDocId) {
@@ -1278,16 +1303,7 @@ async function onAdminManageScan(ticketId, data) {
       const gSnap = await getDoc(doc(db, "groups", data.groupDocId));
       if (gSnap.exists()) {
         const gData = gSnap.data();
-        const cnt = Number(gData.peopleCount || 0);
-        const dstSlot = gData.slotCode || "";
-        if (baseSlot && dstSlot && baseSlot !== dstSlot) {
-          throw new Error(
-            `時間枠が一致しません（対象チケット: ${formatSlotLabel(baseSlot)} / グループ: ${formatSlotLabel(dstSlot)}）。`
-          );
-        }
-        if (cnt < 1 || cnt > 3) {
-          throw new Error("3人以下のグループにのみ組み込めます。");
-        }
+        validateMergeTargetGroup(gData, srcData);
 
         const memberIds = gData.ticketIds || [];
         for (const mId of memberIds) {
@@ -1329,7 +1345,7 @@ async function onAdminManageScan(ticketId, data) {
   setBanner(
     "ok",
     adminManageMode === "merge"
-      ? "組み込みモード（3人以下かつ受付済みのグループQRを読込）"
+      ? "組み込みモード（3人以下かつ受付済みのグループQRを読込・3日目招待券は不可）"
       : "受付前に戻すモード"
   );
 }
@@ -1452,17 +1468,9 @@ async function mergeIntoSelectedGroup() {
   if (!mergeTargetGroup) {
     throw new Error("組み込み先の3人以下かつ受付済みのグループQRコードを読み込んでください。");
   }
-  if (Number(mergeTargetGroup.peopleCount || 0) > 3) {
-    throw new Error("3人以下のグループにのみ組み込めます。");
-  }
 
-  const srcSlot = inspectedTicket.data.slotCode || "";
-  const dstSlot = mergeTargetGroup.slotCode || "";
-  if (srcSlot && dstSlot && srcSlot !== dstSlot) {
-    throw new Error(
-      `時間枠が一致しません（チケット: ${formatSlotLabel(srcSlot)} / グループ: ${formatSlotLabel(dstSlot)}）。`
-    );
-  }
+  const srcData = inspectedTicket.data;
+  validateMergeTargetGroup(mergeTargetGroup, srcData);
 
   const addTicketId = inspectedTicket.ticketId;
   const groupId = mergeTargetGroup.id;
@@ -1473,6 +1481,9 @@ async function mergeIntoSelectedGroup() {
     const gSnap = await tx.get(gRef);
     if (!gSnap.exists()) throw new Error("グループが見つかりません。");
     const gData = gSnap.data();
+
+    validateMergeTargetGroup(gData, srcData);
+
     const ids = gData.ticketIds || [];
     if (ids.length > 3 || ids.includes(addTicketId)) {
       throw new Error("3人以下のグループにのみ組み込めます。");
@@ -1493,11 +1504,12 @@ async function mergeIntoSelectedGroup() {
     }
     const tData = tSnap.data();
 
-    const slotRef = doc(db, "timeSlots", gData.slotCode);
-    const slotSnap = await tx.get(slotRef);
-    const slotData = slotSnap.exists() ? slotSnap.data() : null;
+    const isInviteGroup = gData.ticketType === "invitation";
+    const slotRef = !isInviteGroup && gData.slotCode ? doc(db, "timeSlots", gData.slotCode) : null;
+    const slotSnap = slotRef ? await tx.get(slotRef) : null;
+    const slotData = slotSnap?.exists() ? slotSnap.data() : null;
 
-    if (slotData) {
+    if (slotRef && slotData) {
       tx.update(slotRef, {
         usedCount: Number(slotData.usedCount || 0) + 1,
       });
